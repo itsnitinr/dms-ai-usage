@@ -601,7 +601,6 @@ PluginComponent {
 
                 DankTabBar {
                     width: parent.width - root.contentPadding * 2
-                    height: 30
                     tabHeight: 36
                     spacing: Theme.spacingXXS
                     currentIndex: root.currentTab
