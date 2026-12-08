@@ -11,7 +11,7 @@
 # rate-limit buckets. This is live and does not inspect session rollout logs.
 #
 # Output:
-#   {captured_at, claude: {captured_at, limits:[{label,pct,resets_at}],
+#   {captured_at, claude: {captured_at, plan, limits:[{label,pct,resets_at}],
 #                          spend: {pct,used_minor,limit_minor,currency,exponent,
 #                                  limit_reached}|null}|null,
 #                 codex:  {captured_at, plan, limits:[...],
@@ -138,6 +138,20 @@ fi
 # and so a carried-forward entry can still say why the numbers stopped moving.
 claude_auth=signed_out
 claude_token=$(jq -r '.claudeAiOauth.accessToken // empty' "$claude_creds" 2>/dev/null)
+
+# The plan sits beside the token, recorded at sign-in; the usage endpoint does
+# not say. subscriptionType names it ("max", "pro") and rateLimitTier carries
+# the Max multiplier ("default_claude_max_5x"). A type this does not know still
+# shows, capitalized, and a missing one leaves the plan out.
+claude_plan=$(jq -r '
+  .claudeAiOauth as $o
+  | ($o.subscriptionType // "" | tostring) as $t
+  | if $t == "" or $t == "null" then empty
+    else ($t[:1] | ascii_upcase) + $t[1:]
+         + (($o.rateLimitTier // "" | tostring
+             | capture("_(?<n>[0-9]+)x$").n // null)
+            | if . == null then "" else " " + . + "x" end)
+    end' "$claude_creds" 2>/dev/null)
 if [ -n "$claude_token" ]; then
   claude_exp=$(jq -r '(.claudeAiOauth.expiresAt // 0) / 1000 | floor' "$claude_creds" 2>/dev/null)
   case "$claude_exp" in ''|*[!0-9]*) claude_exp=0 ;; esac
@@ -183,7 +197,7 @@ claude_usage() {
   # A usage response is an object with a five_hour block; error bodies are not.
   echo "$body" | jq -e 'type == "object" and has("five_hour")' >/dev/null 2>&1 || return
 
-  claude_result=$(echo "$body" | jq -c --argjson now "$now" "$JQ_LIB"'
+  claude_result=$(echo "$body" | jq -c --argjson now "$now" --arg plan "$claude_plan" "$JQ_LIB"'
     def lim(b; n): if b == null then empty
                    else {label: n, pct: (b.utilization | floor), resets_at: epoch(b.resets_at)} end;
 
@@ -235,6 +249,7 @@ claude_usage() {
 
     {captured_at: $now,
      limits: ([lim(.five_hour; "5-hour"), lim(.seven_day; "Weekly")] + scoped_limits),
+     plan: (if $plan == "" then null else $plan end),
      spend: spend_block}
   ' 2>/dev/null)
   [ -n "$claude_result" ] || claude_result=null

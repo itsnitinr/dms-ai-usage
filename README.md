@@ -12,7 +12,7 @@ Claude Code and Codex subscription limits in the DankBar.
 
 | Provider | Limits | Freshness |
 | --- | --- | --- |
-| Claude | 5-hour, weekly, any per-model weekly limit (e.g. `Weekly · Fable`), plus usage credits when the account has them | Live — queried on a 6 minute timer |
+| Claude | plan (e.g. `Max 5x`), 5-hour, weekly, any per-model weekly limit (e.g. `Weekly · Fable`), plus usage credits when the account has them | Live — queried on a 6 minute timer |
 | Codex | whatever windows your plan has (weekly on Plus), plus any free resets granted | Live — queried on a 6 minute timer |
 
 Each provider carries a `live` marker in the popout. When a fetch fails, that

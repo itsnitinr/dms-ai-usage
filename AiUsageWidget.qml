@@ -684,6 +684,7 @@ PluginComponent {
                             providerName: "Claude"
                             providerIcon: Qt.resolvedUrl("assets/claude.svg")
                             providerColor: Theme.primary
+                            plan: root.usageData?.claude?.plan ?? ""
                             freshness: root.freshness(root.usageData?.claude)
                             limits: root.claudeLimits
                             spend: root.claudeSpend
@@ -767,8 +768,9 @@ PluginComponent {
                         target: providerLoader.item
                         when: providerLoader.item !== null
                         property: "plan"
-                        value: root.activeProvider === "codex"
-                               ? (root.usageData?.codex?.plan ?? "") : ""
+                        value: (root.activeProvider === "claude"
+                                ? root.usageData?.claude?.plan
+                                : root.usageData?.codex?.plan) ?? ""
                     }
                     Binding {
                         target: providerLoader.item

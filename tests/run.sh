@@ -140,6 +140,19 @@ test_usage() {
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].resets_at')"
     is "auth ok" "ok" "$(printf '%s' "$out" | jq -r '.claude_auth')"
 
+    # The plan comes from the credentials file, not the response.
+    is "no plan recorded leaves it null" "null" \
+        "$(printf '%s' "$out" | jq -r '.claude.plan')"
+    exp_ms=$(( (now + 86400) * 1000 ))
+    printf '{"claudeAiOauth":{"accessToken":"t","expiresAt":%s,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}\n' \
+        "$exp_ms" > "$work/creds-max.json"
+    is "Max plan carries its multiplier" "Max 20x" \
+        "$(usage --creds "$work/creds-max.json" | jq -r '.claude.plan')"
+    printf '{"claudeAiOauth":{"accessToken":"t","expiresAt":%s,"subscriptionType":"pro","rateLimitTier":"default_claude_ai"}}\n' \
+        "$exp_ms" > "$work/creds-pro.json"
+    is "a plan with no multiplier is just its name" "Pro" \
+        "$(usage --creds "$work/creds-pro.json" | jq -r '.claude.plan')"
+
     # Per-model weekly limits live only in the limits list.
     jq '.limits += [
           {kind: "weekly_scoped", group: "weekly", percent: 37.9,
