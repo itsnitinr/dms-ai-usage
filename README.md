@@ -13,7 +13,7 @@ Claude Code and Codex subscription limits in the DankBar.
 | Provider | Limits | Freshness |
 | --- | --- | --- |
 | Claude | plan (e.g. `Max 5x`), 5-hour, weekly, any per-model weekly limit (e.g. `Weekly · Fable`), plus usage credits when the account has them | Live — queried on a 6 minute timer |
-| Codex | whatever windows your plan has (weekly on Plus), plus any free resets granted | Live — queried on a 6 minute timer |
+| Codex | plan (e.g. `Pro 100`), whatever windows your plan has (weekly on Plus), plus any free resets granted | Live — queried on a 6 minute timer |
 
 Each provider carries a `live` marker in the popout. When a fetch fails, that
 provider keeps its previous numbers and the marker becomes their age (`7m ago`)
@@ -79,6 +79,12 @@ is $8.58) all the way to the QML, which is what keeps a zero-decimal currency
 from picking up two decimal places on the way. An account with credits switched
 on but no cap gets the amount alone: there is no fraction to draw.
 
+The plan comes from the same credentials file rather than the endpoint, which
+does not report it: `subscriptionType` names it and `rateLimitTier` carries the
+Max multiplier, so `max` with `default_claude_max_5x` reads `Max 5x`. A type
+with no multiplier is its name capitalized (`Pro`); none at all leaves
+`claude.plan` null and the heading bare.
+
 That endpoint allows only about two requests per five minutes, and Claude Code
 itself draws on the same budget, so a poll returning 429 is routine — hence the
 6 minute timer and the carry-forward above.
@@ -96,6 +102,22 @@ a token is expired so the explanation stays reachable.
 `account/rateLimits/read` JSON-RPC method. The response includes the live usage
 percentage, window duration, reset time, and plan for every metered limit
 bucket. This live-limit path never reads Codex session rollout logs.
+
+The plan arrives as a raw id, so `codex.plan` uses the names Codex itself
+shows. These are taken from Codex 0.171.0:
+
+| `planType` | Shown as |
+| --- | --- |
+| `plus` | Plus |
+| `prolite` | Pro 100 |
+| `pro` | Pro 200 |
+| `promax` | Pro 500 |
+| `enterprise_cbp_automation` | Enterprise (Automation) |
+| `edu_pro` | Edu Pro |
+| `edu` | Education |
+
+Any other id is title-cased word by word (`team` → `Team`), so a plan Codex adds
+later still shows up as something readable.
 
 The same response lists the free rate-limit resets the account has been granted.
 Unspent, unexpired ones become `codex.resets` — `[{title, expires_at}]`, soonest
