@@ -497,6 +497,18 @@ test_codex() {
     PATH="$work/bin:$PATH" CODEX_TIMEOUT=1 bash "$root/fetch-codex-limits.sh" >/dev/null 2>&1
     is "an app-server that never answers times out non-zero" "1" "$?"
 
+    # A JSON-RPC error for id 1 (e.g. signed-out Codex) must fail immediately
+    # rather than sitting out CODEX_TIMEOUT on every poll.
+    printf '%s\n' '{"id":1,"error":{"code":-32000,"message":"not logged in"}}' > "$work/rpc-error.txt"
+    codex_stub "$work/rpc-error.txt"
+    err_start=$(date +%s)
+    PATH="$work/bin:$PATH" CODEX_TIMEOUT=5 bash "$root/fetch-codex-limits.sh" >/dev/null 2>&1
+    err_rc=$?
+    err_elapsed=$(( $(date +%s) - err_start ))
+    is "an id 1 error reply exits non-zero" "1" "$err_rc"
+    is "an id 1 error reply fails fast without waiting for timeout" "true" \
+        "$([ "$err_elapsed" -lt 3 ] && echo true || echo false)"
+
     rm -f "$work/bin/codex"
     PATH="$work/bin:/usr/bin:/bin" CODEX_CMD=definitely-not-installed \
         bash "$root/fetch-codex-limits.sh" >/dev/null 2>&1
