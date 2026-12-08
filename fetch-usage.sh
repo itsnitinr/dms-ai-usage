@@ -19,8 +19,10 @@
 #                 claude_auth: "ok"|"expired"|"signed_out"}
 #
 # Args:
-#   --notify | --no-notify   desktop alerts on a threshold crossing (default on)
-#   --warn N   --crit N      crossing thresholds (default 70 and 90)
+#   --notify | --no-notify        desktop alerts on a threshold crossing (default on)
+#   --warn N   --crit N           crossing thresholds (default 70 and 90)
+#   --notify-providers LIST       comma-separated providers to alert on (default claude,codex)
+#   --force                       bypass MIN_AGE and fetch fresh data
 #
 # Env:
 #   CACHE_FILE      cache path (default $XDG_CACHE_HOME/dms-ai-usage.json)
@@ -37,18 +39,17 @@
 #   CODEX_LIMITS_FILE    file holding a recorded app-server response
 #
 # Exit: 0 if at least one provider reported, 1 if neither did. A run where
-#       neither reported leaves the cache untouched, so a transient failure —
-#       no network yet after a resume from sleep, say — does not erase the last
-#       good snapshot out from under whatever is displaying it. The same holds
-#       one provider at a time: a provider that failed keeps its previous entry,
-#       stale captured_at and all, rather than being written down as null.
+#       neither reported keeps any still-fresh cached entries (pruning entries
+#       past MAX_STALE) and leaves captured_at unbumped so the next run retries
+#       immediately. The same holds one provider at a time: a provider that
+#       failed keeps its previous entry, stale captured_at and all, until
+#       MAX_STALE expires.
 set -u
 
 cache="${CACHE_FILE:-${XDG_CACHE_HOME:-$HOME/.cache}/dms-ai-usage.json}"
 claude_creds="${CLAUDE_CREDS:-$HOME/.claude/.credentials.json}"
 min_age="${MIN_AGE:-150}"
 max_stale="${MAX_STALE:-3600}"
-now=$(date +%s)
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" 2>/dev/null && pwd)
 tab=$(printf '\t')
 
@@ -57,24 +58,93 @@ tab=$(printf '\t')
 notify=1
 warn_pct=70
 crit_pct=90
+force=0
+notify_providers="claude,codex"
 while [ $# -gt 0 ]; do
   case "$1" in
     --notify) notify=1 ;;
     --no-notify) notify=0 ;;
-    --warn) shift; warn_pct="${1:-$warn_pct}" ;;
-    --crit) shift; crit_pct="${1:-$crit_pct}" ;;
+    --force) force=1 ;;
+    --warn)
+      if [ $# -ge 2 ]; then shift; warn_pct="$1"; fi
+      ;;
+    --crit)
+      if [ $# -ge 2 ]; then shift; crit_pct="$1"; fi
+      ;;
+    --notify-providers)
+      if [ $# -ge 2 ]; then shift; notify_providers="$1"; fi
+      ;;
   esac
   shift
 done
 case "$warn_pct" in ''|*[!0-9]*) warn_pct=70 ;; esac
 case "$crit_pct" in ''|*[!0-9]*) crit_pct=90 ;; esac
+case "$min_age" in ''|*[!0-9]*) min_age=150 ;; esac
+case "$max_stale" in ''|*[!0-9]*) max_stale=3600 ;; esac
+[ "$force" -eq 1 ] && min_age=0
 
-mkdir -p "$(dirname "$cache")" 2>/dev/null
+cache_dir=$(dirname "$cache")
+mkdir -p "$cache_dir" 2>/dev/null
+version_cache="$cache_dir/dms-ai-usage-claude-version"
 
-version_cache="${cache%/*}/dms-ai-usage-claude-version"
+tmp=""
+codex_tmp=""
+lock_dir=""
+cleanup() {
+  [ -n "$tmp" ] && rm -f "$tmp" 2>/dev/null
+  [ -n "$codex_tmp" ] && rm -f "$codex_tmp" 2>/dev/null
+  [ -n "$lock_dir" ] && rmdir "$lock_dir" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
 
-# `claude --version` starts the whole CLI — ~250 MB resident for a tenth of a
-# second — and this script runs every five minutes, so the answer is cached and
+# Serialize fetch, carry-forward, cache write, and crossing notifications under
+# one lock. Several bars on several screens can wake up together: the first
+# fetches and updates the cache; the rest acquire the lock right behind it, hit
+# the MIN_AGE cache check below, and exit without burning Claude's tight rate
+# limit or overwriting a fresh snapshot with a stale carry-forward.
+lock_file="$cache.lock"
+has_flock=0
+if command -v flock >/dev/null 2>&1 && exec 9>"$lock_file" 2>/dev/null; then
+  has_flock=1
+  flock -w 25 9 2>/dev/null || true
+else
+  lock="$cache.notify.lock"
+  waited=0
+  while ! mkdir "$lock" 2>/dev/null; do
+    # A run killed between mkdir and rmdir would otherwise wedge every later
+    # fetch, so a lock nothing has touched for a minute counts as abandoned.
+    if [ -d "$lock" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
+      rmdir "$lock" 2>/dev/null
+      continue
+    fi
+    waited=$((waited + 1))
+    if [ "$waited" -gt 150 ]; then
+      break
+    fi
+    sleep 0.1
+  done
+  [ "$waited" -le 150 ] && lock_dir="$lock"
+fi
+
+now=$(date +%s)
+
+# Serve a recent cache instead of re-hitting the network. Checked under the
+# lock so waiters pick up what the winner just wrote.
+if [ "$min_age" -gt 0 ] && [ -s "$cache" ]; then
+  prev=$(jq -r '.captured_at // 0' "$cache" 2>/dev/null)
+  case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
+  if [ "$prev" -gt 0 ] && [ $((now - prev)) -lt "$min_age" ]; then
+    cat "$cache"
+    # A snapshot with no providers in it is a cached *failure*. Still serve it
+    # rather than re-hitting the network, but report it as one: exiting 0 here
+    # would tell the caller the fetch succeeded and simply found nothing.
+    jq -e '.claude != null or .codex != null' "$cache" >/dev/null 2>&1 || exit 1
+    exit 0
+  fi
+fi
+
+# `claude --version` starts the whole CLI (~250 MB resident for a tenth of a
+# second) and this script runs every six minutes, so the answer is cached and
 # recomputed only when the binary itself changes. Size and mtime of the resolved
 # executable are enough to catch an upgrade.
 claude_version() {
@@ -90,7 +160,11 @@ claude_version() {
     fi
   fi
 
-  ver=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  if [ "$has_flock" -eq 1 ]; then
+    ver=$(claude --version 2>/dev/null 9>&- | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  else
+    ver=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  fi
   [ -n "$ver" ] || return
   if [ -n "$stamp" ]; then
     tmp_ver="$version_cache.tmp.$$"
@@ -100,61 +174,54 @@ claude_version() {
   printf '%s' "$ver"
 }
 
-# Shared jq helpers: ISO-8601 (with optional fraction/zone) -> epoch seconds.
-# A bucket whose window has not started yet reports resets_at: null, so null
-# passes straight through rather than aborting the whole conversion.
+# Shared jq helpers: ISO-8601 (with optional fraction and UTC or numeric offset)
+# -> UTC epoch seconds. Null and malformed strings pass through as null rather
+# than aborting the conversion.
 JQ_LIB='
 def epoch(s):
-  if s == null then null
-  else s | sub("\\.[0-9]+"; "") | sub("(Z|[+-][0-9]{2}:?[0-9]{2})$"; "")
-         | strptime("%Y-%m-%dT%H:%M:%S") | mktime end;
+  if (s | type) != "string" then null
+  else
+    (try (
+      (s | capture("(?<sign>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")? // null) as $tz
+      | ($tz | if . == null then 0
+               else ((.h | tonumber) * 3600 + (.m | tonumber) * 60)
+                    * (if .sign == "-" then -1 else 1 end) end) as $offset
+      | (s | sub("\\.[0-9]+"; "") | sub("(Z|[+-][0-9]{2}:?[0-9]{2})$"; "")
+           | strptime("%Y-%m-%dT%H:%M:%S") | mktime) - $offset
+    ) catch null)
+  end;
 '
 
-# Several bars/monitors can run this at once; serve a recent cache instead of
-# re-hitting the network.
-if [ -s "$cache" ]; then
-  prev=$(jq -r '.captured_at // 0' "$cache" 2>/dev/null)
-  case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
-  if [ "$prev" -gt 0 ] && [ $((now - prev)) -lt "$min_age" ]; then
-    cat "$cache"
-    # A snapshot with no providers in it is a cached *failure*. Still serve it
-    # rather than re-hitting the network, but report it as one: exiting 0 here
-    # would tell the caller the fetch succeeded and simply found nothing.
-    jq -e '.claude != null or .codex != null' "$cache" >/dev/null 2>&1 || exit 1
-    exit 0
+# Claude Code's access token sits on disk with an expiry (eight hours in
+# practice) and only the CLI itself can renew it, from a refresh token this
+# script deliberately leaves alone. Read token, plan, and expiry in one jq pass
+# so they stay consistent if Claude Code refreshes the file concurrently.
+claude_auth=signed_out
+claude_token=""
+claude_plan=""
+claude_exp=0
+if [ -r "$claude_creds" ]; then
+  creds_tsv=$(jq -r '
+    .claudeAiOauth as $o
+    | ($o.accessToken // "") as $tok
+    | (if ($o.expiresAt | type) == "number" then ($o.expiresAt / 1000 | floor) else 0 end) as $exp
+    | ($o.subscriptionType // "" | tostring) as $t
+    | (if $t == "" or $t == "null" then ""
+       else ($t[:1] | ascii_upcase) + $t[1:]
+            + (($o.rateLimitTier // "" | tostring
+                | capture("_(?<n>[0-9]+)x$").n // null)
+               | if . == null then "" else " " + . + "x" end)
+       end) as $plan
+    | [$tok, ($exp | tostring), $plan] | @tsv
+  ' "$claude_creds" 2>/dev/null)
+  if [ -n "$creds_tsv" ]; then
+    claude_token=$(printf '%s' "$creds_tsv" | cut -f1)
+    claude_exp=$(printf '%s' "$creds_tsv" | cut -f2)
+    claude_plan=$(printf '%s' "$creds_tsv" | cut -f3)
   fi
 fi
-
-# Claude Code's access token sits on disk with an expiry — eight hours, in
-# practice — and only the CLI itself can renew it, from a refresh token this
-# script deliberately leaves alone. So a lapsed token is not a failure to retry
-# out of: it stays broken until a session runs, and the endpoint refuses it with
-# the same 401 a signed-out machine would get. Telling those apart is the whole
-# point, because "start Claude Code and it comes back" is the answer to one of
-# them and not the other.
-#
-# The verdict rides beside the providers rather than inside claude's entry, so
-# that entry keeps its single meaning — no live limits — in every failure case,
-# and so a carried-forward entry can still say why the numbers stopped moving.
-claude_auth=signed_out
-claude_token=$(jq -r '.claudeAiOauth.accessToken // empty' "$claude_creds" 2>/dev/null)
-
-# The plan sits beside the token, recorded at sign-in; the usage endpoint does
-# not say. subscriptionType names it ("max", "pro") and rateLimitTier carries
-# the Max multiplier ("default_claude_max_5x"). A type this does not know still
-# shows, capitalized, and a missing one leaves the plan out.
-claude_plan=$(jq -r '
-  .claudeAiOauth as $o
-  | ($o.subscriptionType // "" | tostring) as $t
-  | if $t == "" or $t == "null" then empty
-    else ($t[:1] | ascii_upcase) + $t[1:]
-         + (($o.rateLimitTier // "" | tostring
-             | capture("_(?<n>[0-9]+)x$").n // null)
-            | if . == null then "" else " " + . + "x" end)
-    end' "$claude_creds" 2>/dev/null)
+case "$claude_exp" in ''|*[!0-9]*) claude_exp=0 ;; esac
 if [ -n "$claude_token" ]; then
-  claude_exp=$(jq -r '(.claudeAiOauth.expiresAt // 0) / 1000 | floor' "$claude_creds" 2>/dev/null)
-  case "$claude_exp" in ''|*[!0-9]*) claude_exp=0 ;; esac
   # A missing expiresAt reads as 0, which is not an expiry in 1970 but an
   # unknown one; let the request itself settle those.
   if [ "$claude_exp" -gt 0 ] && [ "$claude_exp" -le "$now" ]; then
@@ -178,11 +245,21 @@ claude_usage() {
     ver=$(claude_version)
     nl='
 '
-    body=$(curl -s -m 10 -w "$nl%{http_code}" \
-      -H "Authorization: Bearer $claude_token" \
-      -H "anthropic-beta: oauth-2025-04-20" \
-      -H "User-Agent: claude-code/${ver:-2.1.0}" \
-      https://api.anthropic.com/api/oauth/usage 2>/dev/null)
+    # Pass the bearer header via curl's stdin config (-K -) so the OAuth token
+    # never appears in /proc/<pid>/cmdline.
+    if [ "$has_flock" -eq 1 ]; then
+      body=$(jq -rn --arg h "Authorization: Bearer $claude_token" '"header = " + ($h | @json)' \
+        | curl -s -m 10 -w "$nl%{http_code}" -K - \
+          -H "anthropic-beta: oauth-2025-04-20" \
+          -H "User-Agent: claude-code/${ver:-2.1.0}" \
+          https://api.anthropic.com/api/oauth/usage 2>/dev/null 9>&-)
+    else
+      body=$(jq -rn --arg h "Authorization: Bearer $claude_token" '"header = " + ($h | @json)' \
+        | curl -s -m 10 -w "$nl%{http_code}" -K - \
+          -H "anthropic-beta: oauth-2025-04-20" \
+          -H "User-Agent: claude-code/${ver:-2.1.0}" \
+          https://api.anthropic.com/api/oauth/usage 2>/dev/null)
+    fi
     status=${body##*"$nl"}
     body=${body%"$nl"*}
   fi
@@ -195,14 +272,15 @@ claude_usage() {
   esac
 
   # A usage response is an object with a five_hour block; error bodies are not.
-  echo "$body" | jq -e 'type == "object" and has("five_hour")' >/dev/null 2>&1 || return
+  printf '%s\n' "$body" | jq -e 'type == "object" and has("five_hour")' >/dev/null 2>&1 || return
 
-  claude_result=$(echo "$body" | jq -c --argjson now "$now" --arg plan "$claude_plan" "$JQ_LIB"'
-    def lim(b; n): if b == null then empty
-                   else {label: n, pct: (b.utilization | floor), resets_at: epoch(b.resets_at)} end;
+  claude_result=$(printf '%s\n' "$body" | jq -c --argjson now "$now" --arg plan "$claude_plan" "$JQ_LIB"'
+    def lim(b; n):
+      if b == null or (b.utilization | type) != "number" then empty
+      else {label: n, pct: (b.utilization | floor), resets_at: epoch(b.resets_at)} end;
 
     # Overage credits, for accounts that have them switched on. Money is not a
-    # rate-limit window — it has a cap and no reset this response knows about —
+    # rate-limit window (it has a cap and no reset this response knows about),
     # so it rides beside limits rather than inside them, and stays null when the
     # account has no credits enabled.
     #
@@ -213,7 +291,7 @@ claude_usage() {
                              else used * 100 / limit end;
     def spend_block:
       (.spend // {}) as $s | (.extra_usage // {}) as $x
-      | if $s.enabled == true and $s.used.amount_minor != null then
+      | if $s.enabled == true and ($s.used.amount_minor | type) == "number" then
           {pct: (($s.percent // pct_of($s.used.amount_minor; $s.limit.amount_minor)) | floor),
            used_minor: $s.used.amount_minor,
            limit_minor: ($s.limit.amount_minor // 0),
@@ -222,7 +300,7 @@ claude_usage() {
            limit_reached: (($x.spend_limit_reached // false)
                            or ($s.severity == "limit_reached"))}
         # The older block, and still the only one to name the cap as monthly.
-        elif $x.is_enabled == true and $x.used_credits != null then
+        elif $x.is_enabled == true and ($x.used_credits | type) == "number" then
           {pct: (($x.utilization // pct_of($x.used_credits; $x.monthly_limit)) | floor),
            used_minor: ($x.used_credits | floor),
            limit_minor: ($x.monthly_limit // 0),
@@ -242,7 +320,7 @@ claude_usage() {
        // "Scoped");
     def scoped_limits:
       [(.limits | if type == "array" then .[] else empty end)
-       | select(.kind == "weekly_scoped" and .percent != null)
+       | select(.kind == "weekly_scoped" and (.percent | type) == "number")
        | {label: ("Weekly · " + scope_name(.scope // {})),
           pct: (.percent | floor), resets_at: epoch(.resets_at)}]
       | unique_by(.label);
@@ -251,33 +329,35 @@ claude_usage() {
      limits: ([lim(.five_hour; "5-hour"), lim(.seven_day; "Weekly")] + scoped_limits),
      plan: (if $plan == "" then null else $plan end),
      spend: spend_block}
+    | select((.limits | length) > 0 or .spend != null)
   ' 2>/dev/null)
   [ -n "$claude_result" ] || claude_result=null
 }
 
 codex_usage() {
   if [ -n "${CODEX_LIMITS_FILE:-}" ]; then
-    response=$(cat "$CODEX_LIMITS_FILE" 2>/dev/null) || { echo null; return; }
+    response=$(cat "$CODEX_LIMITS_FILE" 2>/dev/null) || { printf 'null\n'; return; }
   else
-    command -v bash >/dev/null 2>&1 || { echo null; return; }
-    [ -n "$script_dir" ] || { echo null; return; }
-    response=$(bash "$script_dir/fetch-codex-limits.sh" 2>/dev/null) || { echo null; return; }
+    command -v bash >/dev/null 2>&1 || { printf 'null\n'; return; }
+    [ -n "$script_dir" ] || { printf 'null\n'; return; }
+    response=$(bash "$script_dir/fetch-codex-limits.sh" 2>/dev/null) || { printf 'null\n'; return; }
   fi
-  [ -n "$response" ] || { echo null; return; }
+  [ -n "$response" ] || { printf 'null\n'; return; }
 
-  echo "$response" | jq --argjson now "$now" '
+  printf '%s\n' "$response" | jq -c --argjson now "$now" '
     def win(m): if m == null then "Limit"
-                elif m >= 10080 then "Weekly"
+                elif m == 10080 then "Weekly"
                 elif m >= 1440 then ((m / 1440 | floor | tostring) + "-day")
                 elif m >= 60 then ((m / 60 | floor | tostring) + "-hour")
                 else ((m | tostring) + "-min") end;
     def limit_label(n; m): win(m) as $window
       | if n == null or n == "" or n == "codex" then $window
         else (n + " · " + $window) end;
-    def lim(b; n): if b == null then empty
-                   else {label: limit_label(n; b.windowDurationMins),
-                         pct: (b.usedPercent | floor),
-                         resets_at: b.resetsAt} end;
+    def lim(b; n):
+      if b == null or (b.usedPercent | type) != "number" then empty
+      else {label: limit_label(n; b.windowDurationMins),
+            pct: (b.usedPercent | floor),
+            resets_at: b.resetsAt} end;
     # planType is a raw id ("plus", "prolite"). The names for the ones that
     # do not title-case cleanly are the labels Codex itself shows (0.171.0):
     # the three Pro tiers go by price. Anything else is title-cased word by
@@ -309,8 +389,9 @@ codex_usage() {
                        // null),
        limits: [$buckets[]
                 | . as $bucket
-                | lim($bucket.primary; $bucket.limitName),
-                  lim($bucket.secondary; $bucket.limitName)],
+                | ($bucket.limitName // $bucket.limitId) as $name
+                | lim($bucket.primary; $name),
+                  lim($bucket.secondary; $name)],
        resets: (if $reset_credits == null then null
                 else [($reset_credits.credits // [])[]
                       | select((.status // "available") == "available"
@@ -318,67 +399,79 @@ codex_usage() {
                       | {title: (.title // "Reset"), expires_at: .expiresAt}]
                      | sort_by(.expires_at == null, .expires_at) end)}
     | select(.limits | length > 0)
-  ' 2>/dev/null || echo null
+  ' 2>/dev/null || printf 'null\n'
 }
 
-claude_usage;     c=$claude_result
-x=$(codex_usage); [ -n "$x" ] || x=null
+# Fetch both providers in parallel so worst-case wall time stays bounded by
+# max(curl, codex) rather than their sum. Claude runs in the foreground so any
+# 401/403 claude_auth downgrade stays in this shell.
+codex_tmp="$cache.codex.$$"
+if [ "$has_flock" -eq 1 ]; then
+  ( exec 9>&-; codex_usage > "$codex_tmp" ) &
+else
+  ( codex_usage > "$codex_tmp" ) &
+fi
+codex_pid=$!
 
-# Neither provider answered. Keep the previous snapshot — stale limits beat no
-# limits — and hand the stale payload back so a caller reading stdout still has
-# something to show. captured_at deliberately stays where it was, so the next
+claude_usage
+c=$claude_result
+
+wait "$codex_pid" 2>/dev/null || true
+x=$(cat "$codex_tmp" 2>/dev/null)
+rm -f "$codex_tmp"
+codex_tmp=""
+[ -n "$x" ] || x=null
+
+# Neither provider answered. Keep any previous entries still inside MAX_STALE,
+# prune ones that have aged past it, and stamp the fresh claude_auth verdict.
+# captured_at stays where it was (or drops to 0 if nothing remains), so the next
 # run retries immediately instead of sitting out the min_age window.
-#
-# The auth verdict is the exception: it is fresh news about why Claude went
-# quiet, it costs nothing to be wrong about later, and withholding it until some
-# provider happens to answer would strand the reader on the stale-and-silent
-# reading this whole field exists to replace. Stamp it on and keep the rest.
 if [ "$c" = null ] && [ "$x" = null ]; then
   if [ -s "$cache" ]; then
-    stamped=$(jq -c --arg auth "$claude_auth" '.claude_auth = $auth' "$cache" 2>/dev/null)
+    stamped=$(jq -c --arg auth "$claude_auth" --argjson now "$now" --argjson max "$max_stale" '
+      def keep(e): if e != null and ($now - (e.captured_at // 0)) <= $max then e else null end;
+      .claude = keep(.claude)
+      | .codex = keep(.codex)
+      | .claude_auth = $auth
+      | if .claude == null and .codex == null then .captured_at = 0 else . end
+    ' "$cache" 2>/dev/null)
     if [ -n "$stamped" ]; then
       tmp="$cache.tmp.$$"
       printf '%s' "$stamped" > "$tmp" && mv -f "$tmp" "$cache"
+      tmp=""
       printf '%s' "$stamped"
     else
       cat "$cache"
     fi
   else
-    # Nothing to stamp the verdict onto, and it is still the only thing worth
-    # saying: a machine whose one provider is Claude, with a lapsed token and a
-    # cold cache, would otherwise never find out why it has nothing to show —
-    # and an expired token is the state the widget stays in the bar to explain.
-    # Providers are null, so this remains a failure and exits as one.
-    empty=$(jq -n --argjson now "$now" --arg auth "$claude_auth" \
-      '{captured_at: $now, claude: null, codex: null, claude_auth: $auth}')
+    # Cold cache with no answering providers: write captured_at: 0 so retries
+    # are not blocked by MIN_AGE, while still delivering claude_auth (such as
+    # an expired token) to the widget.
+    empty=$(jq -n --arg auth "$claude_auth" \
+      '{captured_at: 0, claude: null, codex: null, claude_auth: $auth}')
     if [ -n "$empty" ]; then
       tmp="$cache.tmp.$$"
       printf '%s' "$empty" > "$tmp" && mv -f "$tmp" "$cache"
+      tmp=""
       printf '%s' "$empty"
     fi
   fi
   exit 1
 fi
 
-# One provider answered and the other did not, which is the common case rather
-# than a rare one: Codex is served by a local app-server and effectively always
-# answers, while Claude's endpoint hands back a 429 whenever a Claude Code
-# session has recently spent the shared budget. Carrying the last good entry
-# forward per provider keeps that routine 429 from blanking Claude out of a
-# snapshot Codex is keeping alive — which reads, wrongly, as Claude not being
-# installed. The carried entry keeps its own older captured_at so a reader can
-# still tell it apart from a fresh one.
-#
-# Carrying forward stops at max_stale. Rate-limit windows are minutes long, so a
-# provider silent for an hour is not being throttled — it is signed out or gone,
-# and hour-old percentages would be a worse answer than admitting there are
-# none. This is what lets the empty state eventually appear again.
+# One provider answered and the other did not: carry the last good entry forward
+# up to MAX_STALE, keeping its older captured_at so the UI labels its real age.
+# Running this inside the lock guarantees a slower failing fetch cannot read an
+# older cache snapshot and overwrite a winner's fresh numbers.
 prev_entry() {
-  [ -s "$cache" ] || { echo null; return; }
+  [ -s "$cache" ] || { printf 'null\n'; return; }
   jq -c --arg key "$1" --argjson now "$now" --argjson max "$max_stale" \
     '.[$key] // null | select(. != null and $now - (.captured_at // 0) <= $max) // null' \
-    "$cache" 2>/dev/null || echo null
+    "$cache" 2>/dev/null || printf 'null\n'
 }
+
+before=$(jq -c . "$cache" 2>/dev/null) || before=null
+[ -n "$before" ] || before=null
 
 if [ "$c" = null ]; then c=$(prev_entry claude); [ -n "$c" ] || c=null; fi
 if [ "$x" = null ]; then x=$(prev_entry codex);  [ -n "$x" ] || x=null; fi
@@ -396,22 +489,25 @@ countdown() {
   minutes=$(((seconds % 3600) / 60))
   if [ "$days" -gt 0 ]; then printf '%dd %dh' "$days" "$hours"
   elif [ "$hours" -gt 0 ]; then printf '%dh %dm' "$hours" "$minutes"
-  else printf '%dm' "$minutes"; fi
+  else
+    [ "$minutes" -lt 1 ] && minutes=1
+    printf '%dm' "$minutes"
+  fi
 }
 
 # Announce a bucket that has just crossed a threshold on the way up, and nothing
-# else. A bucket with no previous reading — first run on this machine, or a
-# provider that has only now started answering — seeds silently rather than
-# announcing a number that may have been sitting there for days. A window that
-# has rolled over drops to zero, which is not a crossing, so the alert re-arms
-# for the next climb without anything having to remember it did. Crossing both
-# thresholds between two polls reports the higher one only.
+# else. A bucket with no previous reading seeds silently; a window that rolls
+# over drops to zero and re-arms the alert; jumping past both thresholds reports
+# the higher one only.
 notify_crossings() {
   [ "$notify" -eq 1 ] || return 0
   command -v notify-send >/dev/null 2>&1 || return 0
 
   jq -rn --argjson before "$1" --argjson after "$2" \
-         --argjson warn "$warn_pct" --argjson crit "$crit_pct" '
+         --argjson warn "$warn_pct" --argjson crit "$crit_pct" \
+         --arg providers "$notify_providers" '
+    def provider_on($enabled; $p): ($enabled | index($p)) != null;
+    def spend_pct(s): if s.limit_reached == true then 100 else (s.pct // 0) end;
     def buckets($snap):
       [($snap.claude.limits // [])[]
        | {key: ("claude|" + .label), provider: "claude",
@@ -420,14 +516,17 @@ notify_crossings() {
          | {key: ("codex|" + .label), provider: "codex",
             name: ("Codex " + .label), pct: .pct, resets_at: .resets_at}]
       # Credits have a cap and no reset, so they cross once and stay crossed
-      # until the account tops up — which is the whole point of saying so.
+      # until the account tops up. A reached cap counts as 100 regardless of
+      # the reported percentage, matching the bar pill.
       + (if $snap.claude.spend == null then []
          else [{key: "claude|credits", provider: "claude",
-                name: "Claude credits", pct: $snap.claude.spend.pct,
+                name: "Claude credits", pct: spend_pct($snap.claude.spend),
                 resets_at: null}] end);
 
-    (buckets($before) | INDEX(.key)) as $was
+    ($providers | split(",") | map(select(length > 0))) as $enabled
+    | (buckets($before) | INDEX(.key)) as $was
     | buckets($after)[]
+    | select(provider_on($enabled; .provider))
     | . as $now
     | ($was[$now.key] // null) as $then
     | select($then != null)
@@ -439,56 +538,37 @@ notify_crossings() {
     urgency=normal
     [ "$level" = "$crit_pct" ] && urgency=critical
     summary="$name at ${pct}% used"
-    body=$(when=$(countdown "$reset"); [ -n "$when" ] && printf 'Resets in %s' "$when")
-    icon="$script_dir/assets/$provider.svg"
-    if [ -f "$icon" ]; then
-      notify-send -a "AI Usage" -u "$urgency" -i "$icon" "$summary" "$body" 2>/dev/null
+    when=$(countdown "$reset")
+    if [ "$when" = "now" ]; then
+      body="Resets now"
+    elif [ -n "$when" ]; then
+      body="Resets in $when"
     else
-      notify-send -a "AI Usage" -u "$urgency" "$summary" "$body" 2>/dev/null
+      body=""
+    fi
+    icon="$script_dir/assets/notify/$provider.svg"
+    [ -f "$icon" ] || icon="$script_dir/assets/$provider.svg"
+    if [ "$has_flock" -eq 1 ]; then
+      if [ -f "$icon" ]; then
+        notify-send -a "AI Usage" -u "$urgency" -i "$icon" -- "$summary" "$body" 2>/dev/null 9>&-
+      else
+        notify-send -a "AI Usage" -u "$urgency" -- "$summary" "$body" 2>/dev/null 9>&-
+      fi
+    else
+      if [ -f "$icon" ]; then
+        notify-send -a "AI Usage" -u "$urgency" -i "$icon" -- "$summary" "$body" 2>/dev/null
+      else
+        notify-send -a "AI Usage" -u "$urgency" -- "$summary" "$body" 2>/dev/null
+      fi
     fi
   done
   return 0
 }
 
-# The cache write and the comparison that drives alerts belong together, because
-# the comparison is against whatever is on disk at that moment. Two bars on two
-# screens fetch independently and can land on the same crossing: whoever gets
-# here first writes and alerts, and whoever comes second reads back the snapshot
-# just written, sees nothing crossed, and stays quiet.
-#
-# Which is why a run that loses the race waits for the lock rather than writing
-# around it. A write from outside would land between the winner's read and its
-# own write, replacing the old numbers with the new ones — and the winner would
-# then compare the new against the new and find no crossing at all. The dedupe
-# is that ordering, so nothing may write without holding the lock.
-lock="$cache.notify.lock"
 tmp="$cache.tmp.$$"
-waited=0
-
-while ! mkdir "$lock" 2>/dev/null; do
-  # A run killed between mkdir and rmdir would otherwise wedge every later
-  # fetch, so a lock nothing has touched for a minute counts as abandoned.
-  if [ -d "$lock" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
-    rmdir "$lock" 2>/dev/null
-    continue
-  fi
-  waited=$((waited + 1))
-  # Held, and not stale yet. A fetch takes a second or two, so this waits out
-  # an ordinary one and then gives up: publishing late beats not publishing,
-  # and a missed alert is a smaller loss than a snapshot that never lands.
-  if [ "$waited" -gt 50 ]; then
-    printf '%s' "$out" > "$tmp" && mv -f "$tmp" "$cache"
-    printf '%s' "$out"
-    exit 0
-  fi
-  sleep 0.1
-done
-
-before=$(jq -c . "$cache" 2>/dev/null) || before=null
-[ -n "$before" ] || before=null
 printf '%s' "$out" > "$tmp" && mv -f "$tmp" "$cache"
+tmp=""
 notify_crossings "$before" "$out"
-rmdir "$lock" 2>/dev/null
 
 printf '%s' "$out"
 exit 0

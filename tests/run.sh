@@ -138,6 +138,14 @@ test_usage() {
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].pct')"
     is "reset time converts to epoch" "1893499200" \
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].resets_at')"
+    jq '.five_hour.resets_at = "2030-01-01T17:30:00+05:30"' \
+        "$fixtures/claude-usage.json" > "$work/claude-tz.json"
+    is "non-UTC reset offset converts to the right UTC epoch" "1893499200" \
+        "$(usage --body "$work/claude-tz.json" | jq -r '.claude.limits[0].resets_at')"
+    jq '.five_hour.utilization = null' \
+        "$fixtures/claude-usage.json" > "$work/claude-null-util.json"
+    is "a null utilization drops only that bucket instead of crashing jq" "Weekly" \
+        "$(usage --body "$work/claude-null-util.json" | jq -r '[.claude.limits[].label] | join(" ")')"
     is "auth ok" "ok" "$(printf '%s' "$out" | jq -r '.claude_auth')"
 
     # The plan comes from the credentials file, not the response.
@@ -262,9 +270,9 @@ test_usage() {
     is "and the provider still answering is unaffected" "Weekly" \
         "$(jq -r '.codex.limits[0].label' "$work/stale-out.json")"
 
-    # Both providers silent: the cache is left exactly as it was, because stale
-    # limits beat none, and captured_at staying put is what makes the next run
-    # retry immediately instead of sitting out the min_age window.
+    # Both providers silent: the cache is left exactly as it was while still
+    # inside MAX_STALE, and captured_at stays put so the next run retries
+    # immediately instead of sitting out the min_age window.
     cache="$work/keep.json"
     usage --cache "$cache" > /dev/null
     kept=$(jq -r '.captured_at' "$cache")
@@ -274,6 +282,43 @@ test_usage() {
         "$(jq -r '.captured_at' "$cache")"
     is "and the auth verdict is still refreshed onto it" "ok" \
         "$(jq -r '.claude_auth' "$cache")"
+
+    # Once a single-provider or offline cache ages past MAX_STALE, a total
+    # failure drops the expired provider and clears captured_at.
+    MAX_STALE=0 CLAUDE_USAGE_BODY="$work/rate-limited.json" \
+    CLAUDE_USAGE_STATUS=500 CLAUDE_CREDS="$work/creds-ok.json" \
+    CODEX_LIMITS_FILE="$silent_codex" CACHE_FILE="$cache" MIN_AGE=0 \
+        sh "$root/fetch-usage.sh" --no-notify > "$work/total-stale.json" 2>/dev/null
+    is "a total failure past MAX_STALE drops stale providers" "null" \
+        "$(jq -r '.claude' "$work/total-stale.json")"
+    is "and resets captured_at so retries are immediate" "0" \
+        "$(jq -r '.captured_at' "$work/total-stale.json")"
+
+    # A cold-cache failure must not trap subsequent polls inside MIN_AGE.
+    cold="$work/cold-fail.json"
+    CLAUDE_USAGE_BODY="$work/rate-limited.json" CLAUDE_USAGE_STATUS=500 \
+    CLAUDE_CREDS="$work/creds-ok.json" CODEX_LIMITS_FILE="$silent_codex" \
+    CACHE_FILE="$cold" MIN_AGE=150 \
+        sh "$root/fetch-usage.sh" --no-notify > /dev/null 2>&1
+    cold_retry=$(CLAUDE_USAGE_BODY="$fixtures/claude-usage.json" CLAUDE_USAGE_STATUS=200 \
+    CLAUDE_CREDS="$work/creds-ok.json" CODEX_LIMITS_FILE="$silent_codex" \
+    CACHE_FILE="$cold" MIN_AGE=150 \
+        sh "$root/fetch-usage.sh" --no-notify 2>/dev/null)
+    is "a cold-cache failure retries immediately even with MIN_AGE=150" "71" \
+        "$(printf '%s' "$cold_retry" | jq -r '.claude.limits[0].pct')"
+
+    # --force bypasses MIN_AGE on manual refresh.
+    jq '.five_hour.utilization = 88.0' "$fixtures/claude-usage.json" > "$work/claude-88.json"
+    cached_pct=$(CLAUDE_USAGE_BODY="$work/claude-88.json" CLAUDE_USAGE_STATUS=200 \
+    CLAUDE_CREDS="$work/creds-ok.json" CODEX_LIMITS_FILE="$silent_codex" \
+    CACHE_FILE="$cold" MIN_AGE=300 \
+        sh "$root/fetch-usage.sh" --no-notify 2>/dev/null | jq -r '.claude.limits[0].pct')
+    forced_pct=$(CLAUDE_USAGE_BODY="$work/claude-88.json" CLAUDE_USAGE_STATUS=200 \
+    CLAUDE_CREDS="$work/creds-ok.json" CODEX_LIMITS_FILE="$silent_codex" \
+    CACHE_FILE="$cold" MIN_AGE=300 \
+        sh "$root/fetch-usage.sh" --no-notify --force 2>/dev/null | jq -r '.claude.limits[0].pct')
+    is "normal fetch respects MIN_AGE" "71" "$cached_pct"
+    is "--force bypasses MIN_AGE" "88" "$forced_pct"
 
     # Codex, from a recorded app-server response.
     out=$(usage --codex "$fixtures/codex-ratelimits.json")
@@ -300,6 +345,21 @@ test_usage() {
         > "$work/codex-odd-plan.json"
     is "an unknown plan is title-cased" "Self Serve Business" \
         "$(usage --codex "$work/codex-odd-plan.json" | jq -r '.codex.plan')"
+
+    # A second bucket with limitName null falls back to limitId instead of
+    # colliding with the primary codex bucket's "Weekly" label.
+    jq '.result.rateLimitsByLimitId.codex_spark = {
+          limitId: "codex_spark", limitName: null,
+          primary: {usedPercent: 40, windowDurationMins: 10080, resetsAt: 1788157768},
+          secondary: null, planType: "plus"
+        }' "$fixtures/codex-ratelimits.json" > "$work/codex-multi.json"
+    is "unnamed secondary Codex bucket uses limitId prefix" "Weekly codex_spark · Weekly" \
+        "$(usage --codex "$work/codex-multi.json" | jq -r '[.codex.limits[].label] | sort | join(" ")')"
+
+    jq '.result.rateLimitsByLimitId.codex.secondary = {usedPercent: null, windowDurationMins: 300, resetsAt: null}' \
+        "$fixtures/codex-ratelimits.json" > "$work/codex-null-pct.json"
+    is "null usedPercent in one Codex window does not drop the valid window" "Weekly" \
+        "$(usage --codex "$work/codex-null-pct.json" | jq -r '[.codex.limits[].label] | join(" ")')"
 
     # Reset credits. Expiries are relative to now, for the same reason the
     # session logs are generated: the recorded fixture's one credit has already
@@ -395,13 +455,43 @@ test_notify() {
     out=$(notify "$cache" "$work/warned.json" --notify)
     has "and the next climb alerts again" "at 75% used" "$out"
 
-    # Credits cross on their own account.
+    # Credits cross on their own account, and limit_reached counts as 100 even
+    # when the reported percent is still below crit.
     cache="$work/n5.json"
     notify "$cache" "$work/quiet.json" --notify > /dev/null
     jq '.five_hour.utilization = 3.0 | .spend.percent = 91' "$base" > "$work/credits-high.json"
     out=$(notify "$cache" "$work/credits-high.json" --notify)
     has "credits crossing alerts" "Claude credits at 91% used" "$out"
     lacks "a credits alert has no reset to promise" "Resets in" "$out"
+
+    cache="$work/n5b.json"
+    notify "$cache" "$work/quiet.json" --notify > /dev/null
+    jq '.five_hour.utilization = 3.0 | .spend.percent = 40 | .spend.severity = "limit_reached"' \
+        "$base" > "$work/credits-reached.json"
+    out=$(notify "$cache" "$work/credits-reached.json" --notify)
+    has "limit_reached triggers a critical credits alert" "-u critical" "$out"
+    has "limit_reached reports 100% used" "Claude credits at 100% used" "$out"
+
+    # --notify-providers suppresses alerts for disabled providers.
+    cache="$work/n5c.json"
+    notify "$cache" "$work/quiet.json" --notify > /dev/null
+    out=$(notify "$cache" "$work/critical.json" --notify --notify-providers codex)
+    is "--notify-providers suppresses disabled providers" "" "$out"
+
+    # Reset countdowns under a minute floor at 1m, and elapsed resets say
+    # "Resets now" rather than "Resets in now".
+    cache="$work/n5d.json"
+    notify "$cache" "$work/quiet.json" --notify > /dev/null
+    jq --arg r "$(iso "$((now + 25))")" '.five_hour.utilization = 75.0 | .five_hour.resets_at = $r | .spend.percent = 4' \
+        "$base" > "$work/soon.json"
+    out=$(notify "$cache" "$work/soon.json" --notify)
+    has "sub-minute reset floors at 1m" "Resets in 1m" "$out"
+
+    jq --arg r "$(iso "$((now - 10))")" '.five_hour.utilization = 95.0 | .five_hour.resets_at = $r | .spend.percent = 4' \
+        "$base" > "$work/elapsed.json"
+    out=$(notify "$cache" "$work/elapsed.json" --notify)
+    has "past reset says Resets now" "Resets now" "$out"
+    lacks "past reset never says Resets in now" "Resets in now" "$out"
 
     # Thresholds come from the caller.
     cache="$work/n6.json"
@@ -442,6 +532,30 @@ test_notify() {
     done
     wait
     is "four concurrent fetches alert once" "1" \
+        "$(grep -c '5-hour' "$work/notify.log")"
+
+    # A racing fetch that hits 429 must not overwrite the winner's fresh Claude
+    # reading with the older pre-race cache entry.
+    cache="$work/n10.json"
+    notify "$cache" "$work/quiet.json" --notify > /dev/null
+    : > "$work/notify.log"
+    (
+        NOTIFY_LOG="$work/notify.log" PATH="$work/bin:$PATH" \
+        CLAUDE_USAGE_BODY="$work/critical.json" CLAUDE_CREDS="$work/creds-ok.json" \
+        CODEX_LIMITS_FILE="$fixtures/codex-ratelimits.json" CACHE_FILE="$cache" MIN_AGE=0 \
+            sh "$root/fetch-usage.sh" --notify > /dev/null 2>&1
+    ) &
+    (
+        NOTIFY_LOG="$work/notify.log" PATH="$work/bin:$PATH" \
+        CLAUDE_USAGE_BODY="$work/rate-limited.json" CLAUDE_USAGE_STATUS=429 \
+        CLAUDE_CREDS="$work/creds-ok.json" CODEX_LIMITS_FILE="$fixtures/codex-ratelimits.json" \
+        CACHE_FILE="$cache" MIN_AGE=0 \
+            sh "$root/fetch-usage.sh" --notify > /dev/null 2>&1
+    ) &
+    wait
+    is "a racing 429 never overwrites a winner's fresh reading" "95" \
+        "$(jq -r '.claude.limits[0].pct' "$cache")"
+    is "and the winner still alerts once" "1" \
         "$(grep -c '5-hour' "$work/notify.log")"
 }
 
