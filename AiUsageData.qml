@@ -16,9 +16,10 @@ Item {
     // Separates "no limits yet" from "asked, and there are none". Without it an
     // empty result reads as a spinner that never finishes.
     property bool fetchedOnce: false
+    property bool limitsLoading: false
     property int now: Math.floor(Date.now() / 1000)
     // Attempt time, not success time: an offline retry must still push this
-    // forward, or the staleness check below would refire every second.
+    // forward, or the staleness check below would refire every tick.
     property int lastFetchAt: 0
 
     // Empty on Overview. Selecting a provider tab starts only that provider's
@@ -37,13 +38,36 @@ Item {
     // on that edge, so any Claude Code session running alongside the bar pushed
     // the poll over it; six minutes leaves the budget room for both.
     readonly property int refreshSeconds: 360
-    readonly property string scriptPath: Qt.resolvedUrl("fetch-usage.sh").toString().replace("file://", "")
-    readonly property string historyPath: Qt.resolvedUrl("fetch-history.sh").toString().replace("file://", "")
+    readonly property string scriptPath:
+        decodeURIComponent(Qt.resolvedUrl("fetch-usage.sh").toString().replace(/^file:\/\//, ""))
+    readonly property string historyPath:
+        decodeURIComponent(Qt.resolvedUrl("fetch-history.sh").toString().replace(/^file:\/\//, ""))
     readonly property string cacheDir:
         (Quickshell.env("XDG_CACHE_HOME") || (Quickshell.env("HOME") + "/.cache"))
     readonly property string cachePath: cacheDir + "/dms-ai-usage.json"
     readonly property string claudeHistoryPath: cacheDir + "/dms-ai-usage-claude-history.json"
     readonly property string codexHistoryPath: cacheDir + "/dms-ai-usage-codex-history.json"
+
+    function formatTokens(n) {
+        if (!n)
+            return "0"
+        if (n >= 1000000000)
+            return (n / 1000000000).toFixed(n >= 10000000000 ? 0 : 1) + "B"
+        if (n >= 1000000)
+            return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1) + "M"
+        if (n >= 1000)
+            return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "K"
+        return String(n)
+    }
+
+    function formatAge(minutes) {
+        const clamped = Math.max(1, minutes)
+        if (clamped < 60)
+            return clamped + "m ago"
+        const h = Math.floor(clamped / 60)
+        const m = clamped % 60
+        return m > 0 ? h + "h " + m + "m ago" : h + "h ago"
+    }
 
     function countdown(reset) {
         const s = reset - now
@@ -62,10 +86,21 @@ Item {
     // A window that has not been opened yet has no reset time; saying it resets
     // "now" would read as if it had just rolled over.
     function resetLabel(reset) {
-        return reset ? "Resets in " + countdown(reset) : "Window not started"
+        if (!reset)
+            return "Window not started"
+        if (reset <= now)
+            return "Resets now"
+        return "Resets in " + countdown(reset)
     }
 
-    // Follows the shell's own clock preference, minus its seconds setting —
+    function expiryLabel(credit, includeTitle) {
+        let left = "No expiry"
+        if (credit.expires_at)
+            left = credit.expires_at <= now ? "Expiring now" : countdown(credit.expires_at) + " left"
+        return includeTitle ? credit.title + " · " + left : left
+    }
+
+    // Follows the shell's own clock preference, minus its seconds setting:
     // seconds on a reset that is hours away would be noise.
     function timeFormat() {
         if (SettingsData.use24HourClock)
@@ -104,7 +139,7 @@ Item {
 
     // Credit amounts arrive as minor units with their own exponent (858 with
     // exponent 2 is $8.58), so the exponent decides the decimal places rather
-    // than the locale: a currency that has none — JPY — must not be handed two.
+    // than the locale: a currency that has none (JPY) must not be handed two.
     // Falls back to the bare code for a currency with no symbol here, since
     // "1200 CHF" reads correctly and "$1200" would not.
     readonly property var currencySymbols: ({
@@ -135,24 +170,24 @@ Item {
     }
 
     // A provider whose entry predates the snapshot holding it was carried
-    // forward from an earlier fetch because this one failed — see the tail of
-    // fetch-usage.sh. Labelling those numbers "live" is the one thing this
-    // widget must not do, so say how old they actually are instead. Comparing
-    // against the snapshot rather than against wall-clock time keeps a healthy
-    // provider reading "live" for the whole refresh interval.
+    // forward from an earlier fetch because this one failed. Checking wall-clock
+    // age as well catches total-failure caches (offline or single-provider 429)
+    // where capturedAt itself stopped advancing, while keeping a healthy
+    // provider reading "live" for the whole refresh interval plus a short grace.
     function freshness(snapshot) {
         if (!snapshot)
             return "unavailable"
         const ts = snapshot.captured_at || 0
-        if (ts <= 0 || ts >= capturedAt)
+        if (ts <= 0)
             return "live"
-        return Math.max(1, minutesSince(ts)) + "m ago"
+        if (ts >= capturedAt && (now - ts) < refreshSeconds + 60)
+            return "live"
+        return formatAge(Math.max(1, minutesSince(ts)))
     }
 
     // Claude's access token lapses on a timer that only the CLI resets, so the
     // everyday reason its limits go missing is neither an outage nor an absent
-    // install — and "unavailable" describes both of those and not this one. Name
-    // the state instead, and say the thing that ends it.
+    // install. Name the state instead, and say the thing that ends it.
     function authLabel(provider) {
         if (provider !== "claude" || claudeAuth === "ok")
             return ""
@@ -187,24 +222,86 @@ Item {
     // Threshold alerts are the script's job, not this file's: it is the one
     // place that knows a fetch actually happened, and it compares against the
     // cache on disk, so several bars on several screens produce one alert
-    // between them instead of one each. The thresholds ride along from the
-    // widget rather than being declared a second time down there.
+    // between them instead of one each. The thresholds and enabled providers
+    // ride along from the widget rather than being declared a second time.
     property bool notifyThresholds: true
     property int warnPct: 70
     property int critPct: 90
+    property bool showClaude: true
+    property bool showCodex: true
 
-    function refreshLimits() {
-        lastFetchAt = now
+    function notifyProvidersArg() {
+        const enabled = []
+        if (showClaude)
+            enabled.push("claude")
+        if (showCodex)
+            enabled.push("codex")
+        return enabled.length > 0 ? enabled.join(",") : "none"
+    }
+
+    function applyLimits(raw) {
+        if (!raw || !raw.trim())
+            return false
+        try {
+            const o = JSON.parse(raw)
+            root.capturedAt = o.captured_at || 0
+            root.claude = o.claude || null
+            root.codex = o.codex || null
+            // A cache written before this field existed is not evidence of
+            // trouble, so absence reads as "ok" and the display is unchanged.
+            root.claudeAuth = o.claude_auth || "ok"
+            root.now = Math.floor(Date.now() / 1000)
+            return true
+        } catch (e) {
+            console.warn("aiUsage: bad limits cache:", e)
+            return false
+        }
+    }
+
+    function applyHistory(provider, raw) {
+        if (!raw || !raw.trim())
+            return false
+        try {
+            const o = JSON.parse(raw)
+            if (o.provider !== provider || !Array.isArray(o.hourly)
+                    || !Array.isArray(o.daily) || !Array.isArray(o.models))
+                throw new Error("unexpected " + provider + " history schema")
+            if (provider === "claude")
+                root.claudeHistory = o
+            else
+                root.codexHistory = o
+            root.now = Math.floor(Date.now() / 1000)
+            return true
+        } catch (e) {
+            console.warn("aiUsage: bad " + provider + " history cache:", e)
+            return false
+        }
+    }
+
+    function refreshLimits(force) {
+        lastFetchAt = Math.floor(Date.now() / 1000)
+        limitsLoading = true
         const args = ["sh", scriptPath,
                       notifyThresholds ? "--notify" : "--no-notify",
-                      "--warn", String(warnPct), "--crit", String(critPct)]
-        Proc.runCommand("aiUsage.fetch", args, function () {
+                      "--warn", String(warnPct), "--crit", String(critPct),
+                      "--notify-providers", notifyProvidersArg()]
+        if (force)
+            args.push("--force")
+        Proc.runCommand("aiUsage.fetch", args, function (stdout) {
+            root.limitsLoading = false
+            // Parse stdout directly before marking fetchedOnce so a cold cache
+            // never waits on FileView detecting initial file creation or flashes
+            // the pill away while an async reload is still in flight.
+            if (!root.applyLimits(stdout))
+                cacheFile.reload()
             root.fetchedOnce = true
         }, 100, 20000)
     }
 
-    function refreshHistory(provider) {
+    function refreshHistory(provider, force) {
         if (provider !== "claude" && provider !== "codex")
+            return
+        if (!force && historyLoading(provider))
             return
 
         if (provider === "claude") {
@@ -215,9 +312,18 @@ Item {
             codexHistoryFailed = false
         }
 
-        Proc.runCommand("aiUsage.history." + provider,
-                        ["sh", historyPath, provider],
-                        function (stdout, exitCode) {
+        const args = ["sh", historyPath]
+        if (force)
+            args.push("--force")
+        args.push(provider)
+
+        Proc.runCommand("aiUsage.history." + provider, args, function (stdout, exitCode) {
+            if (exitCode === 0 && !root.applyHistory(provider, stdout)) {
+                if (provider === "claude")
+                    claudeHistoryFile.reload()
+                else
+                    codexHistoryFile.reload()
+            }
             if (provider === "claude") {
                 root.claudeHistoryLoading = false
                 root.claudeHistoryFailed = (exitCode !== 0)
@@ -233,42 +339,48 @@ Item {
     // chart nobody is looking at is not, so analytics stop when the popout does.
     property bool popoutVisible: false
 
-    function refresh() {
-        refreshLimits()
+    function refresh(force) {
+        refreshLimits(!!force)
         if (popoutVisible && activeProvider !== "")
-            refreshHistory(activeProvider)
+            refreshHistory(activeProvider, !!force)
     }
 
     onActiveProviderChanged: {
-        if (activeProvider !== "")
-            refreshHistory(activeProvider)
+        if (activeProvider !== "") {
+            now = Math.floor(Date.now() / 1000)
+            refreshHistory(activeProvider, false)
+        }
     }
 
     // Re-opening on a provider tab picks up whatever it missed while hidden. The
     // script's own cache window keeps a quick close/open from rescanning.
     onPopoutVisibleChanged: {
-        if (popoutVisible && activeProvider !== "")
-            refreshHistory(activeProvider)
+        if (popoutVisible) {
+            now = Math.floor(Date.now() / 1000)
+            if (activeProvider !== "")
+                refreshHistory(activeProvider, false)
+        }
     }
 
-    Component.onCompleted: refreshLimits()
+    Component.onCompleted: refreshLimits(false)
 
-    // Refreshes hang off the one-second tick rather than a refreshSeconds Timer
-    // because Qt timers run on a monotonic clock that stops while the machine is
-    // suspended: a plain Timer resumes counting where it left off instead of
-    // firing, so a laptop woken from sleep sits on stale limits for minutes.
-    // Wall-clock elapsed time is the honest measure, and it also catches up
-    // immediately on resume. A backwards clock jump (elapsed < 0) refreshes once
-    // and re-bases lastFetchAt.
+    // Refreshes hang off a wall-clock check rather than a refreshSeconds Timer
+    // because Qt timers run on a monotonic clock that pauses while the machine
+    // is suspended. Comparing a local timestamp keeps suspend-resume snappy
+    // without mutating `now` every second, so hidden popout bindings and
+    // Repeater models stay quiet when nothing displays seconds.
     Timer {
-        interval: 1000
+        interval: 2000
         running: true
         repeat: true
         onTriggered: {
-            root.now = Math.floor(Date.now() / 1000)
-            const elapsed = root.now - root.lastFetchAt
+            const ts = Math.floor(Date.now() / 1000)
+            if (root.popoutVisible
+                    && Math.floor(ts / 60) !== Math.floor(root.now / 60))
+                root.now = ts
+            const elapsed = ts - root.lastFetchAt
             if (elapsed >= root.refreshSeconds || elapsed < 0)
-                root.refresh()
+                root.refresh(false)
         }
     }
 
@@ -277,19 +389,7 @@ Item {
         path: root.cachePath
         watchChanges: true
 
-        onLoaded: {
-            try {
-                const o = JSON.parse(cacheFile.text())
-                root.capturedAt = o.captured_at || 0
-                root.claude = o.claude || null
-                root.codex = o.codex || null
-                // A cache written before this field existed is not evidence of
-                // trouble, so absence reads as "ok" and the display is unchanged.
-                root.claudeAuth = o.claude_auth || "ok"
-            } catch (e) {
-                console.warn("aiUsage: bad limits cache:", e)
-            }
-        }
+        onLoaded: root.applyLimits(cacheFile.text())
         onFileChanged: reload()
     }
 
@@ -298,17 +398,7 @@ Item {
         path: root.claudeHistoryPath
         watchChanges: true
 
-        onLoaded: {
-            try {
-                const o = JSON.parse(claudeHistoryFile.text())
-                if (o.provider !== "claude" || !Array.isArray(o.hourly)
-                        || !Array.isArray(o.daily) || !Array.isArray(o.models))
-                    throw new Error("unexpected Claude history schema")
-                root.claudeHistory = o
-            } catch (e) {
-                console.warn("aiUsage: bad Claude history cache:", e)
-            }
-        }
+        onLoaded: root.applyHistory("claude", claudeHistoryFile.text())
         onFileChanged: reload()
     }
 
@@ -317,17 +407,7 @@ Item {
         path: root.codexHistoryPath
         watchChanges: true
 
-        onLoaded: {
-            try {
-                const o = JSON.parse(codexHistoryFile.text())
-                if (o.provider !== "codex" || !Array.isArray(o.hourly)
-                        || !Array.isArray(o.daily) || !Array.isArray(o.models))
-                    throw new Error("unexpected Codex history schema")
-                root.codexHistory = o
-            } catch (e) {
-                console.warn("aiUsage: bad Codex history cache:", e)
-            }
-        }
+        onLoaded: root.applyHistory("codex", codexHistoryFile.text())
         onFileChanged: reload()
     }
 }
