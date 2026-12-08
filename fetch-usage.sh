@@ -217,8 +217,24 @@ claude_usage() {
            limit_reached: ($x.spend_limit_reached // false)}
         else null end;
 
+    # Weekly limits held to one model (or surface) appear only in the limits
+    # list, not as top-level blocks like five_hour and seven_day: the older
+    # seven_day_opus/seven_day_sonnet blocks now come back null. Each is named
+    # the way the Codex buckets are, "Weekly · <scope>".
+    def scope_name(s):
+      (s.model.display_name
+       // (s.surface | if type == "object" then .display_name
+                      elif type == "string" then . else null end)
+       // "Scoped");
+    def scoped_limits:
+      [(.limits | if type == "array" then .[] else empty end)
+       | select(.kind == "weekly_scoped" and .percent != null)
+       | {label: ("Weekly · " + scope_name(.scope // {})),
+          pct: (.percent | floor), resets_at: epoch(.resets_at)}]
+      | unique_by(.label);
+
     {captured_at: $now,
-     limits: [lim(.five_hour; "5-hour"), lim(.seven_day; "Weekly")],
+     limits: ([lim(.five_hour; "5-hour"), lim(.seven_day; "Weekly")] + scoped_limits),
      spend: spend_block}
   ' 2>/dev/null)
   [ -n "$claude_result" ] || claude_result=null

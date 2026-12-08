@@ -140,6 +140,24 @@ test_usage() {
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].resets_at')"
     is "auth ok" "ok" "$(printf '%s' "$out" | jq -r '.claude_auth')"
 
+    # Per-model weekly limits live only in the limits list.
+    jq '.limits += [
+          {kind: "weekly_scoped", group: "weekly", percent: 37.9,
+           resets_at: "2030-01-02T00:00:00+00:00",
+           scope: {model: {id: null, display_name: "Fable"}, surface: null}},
+          {kind: "weekly_scoped", group: "weekly", percent: 5,
+           resets_at: null, scope: null}]' \
+        "$fixtures/claude-usage.json" > "$work/scoped.json"
+    out_scoped=$(usage --body "$work/scoped.json")
+    is "scoped weekly limits follow the two windows" \
+        "5-hour Weekly Weekly · Fable Weekly · Scoped" \
+        "$(printf '%s' "$out_scoped" | jq -r '[.claude.limits[].label] | join(" ")')"
+    is "scoped limit pct and reset" "37 1893542400" \
+        "$(printf '%s' "$out_scoped" | jq -r '.claude.limits[2] | "\(.pct) \(.resets_at)"')"
+    jq '.limits = "nope"' "$fixtures/claude-usage.json" > "$work/limits-odd.json"
+    is "a non-list limits field is ignored" "5-hour Weekly" \
+        "$(usage --body "$work/limits-odd.json" | jq -r '[.claude.limits[].label] | join(" ")')"
+
     # Credits: the spend block, the extra_usage fallback, and every reason to
     # report nothing at all.
     is "spend block read" "43 858 2000 USD 2 false" \
