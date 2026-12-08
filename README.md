@@ -31,11 +31,11 @@ the color can never disagree. A vertical bar drops the percent sign, because the
 pill is only as wide as the bar is thick.
 
 Hovering the pill names which limit that number came from —
-`Codex Weekly 12% · Claude Weekly 20%`, plus `Credits 43%` when the account has
-them. `DankTooltip` is one line and clamps at 300px, so the window labels drop
-out when the line would not fit whole, rather than letting an ellipsis eat
-whichever provider comes last. The tooltip yields while the popout is open,
-including on bars that open popouts on hover.
+`Codex Weekly 12% · Claude Weekly 20%`, plus `Credits 43%` (or the spent amount
+when uncapped) when the account has them. `DankTooltip` is one line and clamps
+at 300px, so the window labels drop out when the line would not fit whole,
+rather than letting an ellipsis eat whichever provider comes last. The tooltip
+yields while the popout is open, including on bars that open popouts on hover.
 
 A limit passing 70% raises a desktop notification, and 90% raises a critical
 one, at most once per window per threshold. Details in **Threshold
@@ -52,7 +52,8 @@ Left-click for a three-tab detail popout:
 Provider analytics are lazy: opening Overview never scans session logs. The
 first visit to Codex or Claude builds only that provider's cache, after which
 the active tab refreshes on the same timer. Refresh from the header button, or
-right-click the pill.
+right-click the pill, to force an immediate fetch and rescan bypassing the
+cache window.
 
 Analytics count local session tokens, while the meters are subscription limits
 published by each provider. Limit utilization is weighted by model and plan, so
@@ -133,11 +134,11 @@ Both providers are optional — the widget renders whichever ones report.
 
 `fetch-usage.sh` raises them, not the QML, for two reasons: it is the one place
 that knows a fetch actually happened rather than a cache being served, and it
-compares the new numbers against the cache still on disk. The write and that
-comparison share a lock, so several bars on several screens produce one alert
-between them — whoever writes first alerts, and the others read back the
-snapshot just written and find nothing crossed. Thresholds are passed in from
-the widget (`--warn`, `--crit`) rather than declared a second time in shell.
+compares the new numbers against the cache still on disk. The fetch, cache
+write, and crossing comparison share a lock, so several bars on several screens
+make one upstream request and produce one alert between them. Thresholds and
+enabled providers are passed in from the widget (`--warn`, `--crit`,
+`--notify-providers`) rather than declared a second time in shell.
 
 Only an upward crossing counts, which makes the "once per window" behaviour fall
 out of the data instead of needing to be remembered anywhere:
@@ -188,10 +189,12 @@ Settings → Plugins → AI Usage:
 - **Bar pill contents** — icon only, icon and percentage, or percentage only
 - **Tint the bar icon by usage**
 - **Notify at usage thresholds**
+- **Warning threshold** / **Critical threshold**
 - **Count credit spend in the bar tint**
 
-The first two control which providers appear in Overview and contribute to the
-bar warning color. Provider tabs remain available for direct inspection.
+The first two control which providers appear in Overview, contribute to the bar
+pill number and warning color, and raise threshold notifications. Provider tabs
+remain available for direct inspection.
 
 **Bar pill contents** decides what the pill draws; the hover summary is there in
 every mode. Percentage-only suits a bar already carrying plenty of glyphs. Note
@@ -201,11 +204,11 @@ choosing on purpose rather than ending up with.
 
 The tint toggle turns the bar icon's warning color off entirely: the glyph holds the
 ordinary bar text color at any utilization, and the popout still carries the
-percentages. Thresholds live in `AiUsageWidget.qml`: `warnPct` (70, amber) and
-`critPct` (90, red). They set the notification levels too — the widget passes
-them to `fetch-usage.sh` — so a bar that has gone amber and a notification
-saying so are always the same event. The bar glyph is the `name:` on the
-`DankIcon` in `BarPill` — any Material Symbols name works.
+percentages. **Warning threshold** (default 70%, amber) and **Critical
+threshold** (default 90%, red) govern both the bar color and the notification
+levels — the widget passes them to `fetch-usage.sh` — so a bar that has gone
+amber and a notification saying so are always the same event. The bar glyph is
+the `name:` on the `DankIcon` in `BarPill` — any Material Symbols name works.
 
 **Notify at usage thresholds** is on by default. A normal notification at
 `warnPct`, a critical one at `critPct`, carrying the provider's own icon and how
@@ -243,10 +246,12 @@ bar's settings.
 | `AiUsageSettings.qml` | settings page |
 | `tests/run.sh` | fixture tests for all three scripts |
 | `assets/*.svg` | provider logos, normalized to a white fill |
+| `assets/notify/*.svg` | badged provider icons for light and dark desktop notifications |
 
-The logos ship with a `#ffffff` fill so `DankSVGIcon`'s `colorOverride` lands
-exactly on the theme color — colorization multiplies by source luminance, so a
-black-filled source would stay black.
+The popout logos ship with a `#ffffff` fill so `DankSVGIcon`'s `colorOverride`
+lands exactly on the theme color — colorization multiplies by source luminance,
+so a black-filled source would stay black. Notifications use the badged icons in
+`assets/notify/` instead so they stay legible on light notification themes.
 
 ## Development
 

@@ -35,15 +35,44 @@ PluginSettings {
     ToggleSetting {
         settingKey: "tintBarIcon"
         label: "Tint the bar icon by usage"
-        description: "Amber past 70%, red past 90%. Off keeps the normal bar text color."
+        description: "Amber at the warning threshold, red at critical. Off keeps the normal bar text color."
         defaultValue: true
     }
 
     ToggleSetting {
         settingKey: "notifyThresholds"
         label: "Notify at usage thresholds"
-        description: "Once per window as a limit passes 70%, again at 90%"
+        description: "Once per window as a limit passes the warning and critical thresholds"
         defaultValue: true
+    }
+
+    SelectionSetting {
+        settingKey: "warnPct"
+        label: "Warning threshold"
+        description: "Amber bar color and normal notification level"
+        defaultValue: "70"
+        options: [
+            {"label": "50%", "value": "50"},
+            {"label": "60%", "value": "60"},
+            {"label": "70%", "value": "70"},
+            {"label": "75%", "value": "75"},
+            {"label": "80%", "value": "80"},
+            {"label": "85%", "value": "85"}
+        ]
+    }
+
+    SelectionSetting {
+        settingKey: "critPct"
+        label: "Critical threshold"
+        description: "Red bar color and critical notification level"
+        defaultValue: "90"
+        options: [
+            {"label": "75%", "value": "75"},
+            {"label": "80%", "value": "80"},
+            {"label": "85%", "value": "85"},
+            {"label": "90%", "value": "90"},
+            {"label": "95%", "value": "95"}
+        ]
     }
 
     ToggleSetting {

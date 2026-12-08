@@ -9,8 +9,14 @@ PluginComponent {
     id: root
     pluginId: "aiUsage"
 
-    readonly property int warnPct: 70
-    readonly property int critPct: 90
+    function parsePct(raw, fallback) {
+        const value = Number(raw)
+        return Number.isFinite(value) && value > 0 && value <= 100
+            ? Math.round(value) : fallback
+    }
+
+    readonly property int warnPct: parsePct(pluginData.warnPct, 70)
+    readonly property int critPct: Math.max(warnPct, parsePct(pluginData.critPct, 90))
     readonly property bool showClaude: pluginData.showClaude !== false
     readonly property bool showCodex: pluginData.showCodex !== false
     // "icon" | "iconValue" | "value"
