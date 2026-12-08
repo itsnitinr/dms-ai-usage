@@ -277,7 +277,7 @@ test_usage() {
 
     # Codex, from a recorded app-server response.
     out=$(usage --codex "$fixtures/codex-ratelimits.json")
-    is "codex plan" "plus" "$(printf '%s' "$out" | jq -r '.codex.plan')"
+    is "codex plan is named" "Plus" "$(printf '%s' "$out" | jq -r '.codex.plan')"
     is "a 10080-minute window is named weekly" "Weekly" \
         "$(printf '%s' "$out" | jq -r '.codex.limits[0].label')"
     is "codex percentage floors" "15" \
@@ -289,8 +289,17 @@ test_usage() {
         > "$work/codex-by-id.json"
     is "by-id-only response still yields limits" "Weekly" \
         "$(usage --codex "$work/codex-by-id.json" | jq -r '.codex.limits[0].label')"
-    is "by-id-only response still yields the plan" "plus" \
+    is "by-id-only response still yields the plan" "Plus" \
         "$(usage --codex "$work/codex-by-id.json" | jq -r '.codex.plan')"
+
+    jq '.result.rateLimits.planType = "prolite"' "$fixtures/codex-ratelimits.json" \
+        > "$work/codex-prolite.json"
+    is "prolite reads as Pro Lite" "Pro Lite" \
+        "$(usage --codex "$work/codex-prolite.json" | jq -r '.codex.plan')"
+    jq '.result.rateLimits.planType = "self_serve_business"' "$fixtures/codex-ratelimits.json" \
+        > "$work/codex-odd-plan.json"
+    is "an unknown plan is title-cased" "Self Serve Business" \
+        "$(usage --codex "$work/codex-odd-plan.json" | jq -r '.codex.plan')"
 
     # Reset credits. Expiries are relative to now, for the same reason the
     # session logs are generated: the recorded fixture's one credit has already

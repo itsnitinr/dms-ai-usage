@@ -278,6 +278,15 @@ codex_usage() {
                    else {label: limit_label(n; b.windowDurationMins),
                          pct: (b.usedPercent | floor),
                          resets_at: b.resetsAt} end;
+    # planType is a raw id ("plus", "prolite"). Name the ones that do not
+    # title-case cleanly; anything else is title-cased word by word.
+    def plan_name(p):
+      if p == null or p == "" then null
+      else ({prolite: "Pro Lite", edu: "Edu", education: "Edu"}[p | ascii_downcase]
+            // (p | tostring | split("_")
+                | map(select(length > 0) | (.[:1] | ascii_upcase) + .[1:])
+                | join(" ")))
+      end;
     .result as $result
     | (if (($result.rateLimitsByLimitId // {}) | length) > 0
        then [$result.rateLimitsByLimitId[]]
@@ -291,9 +300,9 @@ codex_usage() {
     # simply has none.
     | ($result.rateLimitResetCredits // null) as $reset_credits
     | {captured_at: $now,
-       plan: ($result.rateLimits.planType
-              // ($buckets | map(.planType) | map(select(. != null)) | first)
-              // null),
+       plan: plan_name($result.rateLimits.planType
+                       // ($buckets | map(.planType) | map(select(. != null)) | first)
+                       // null),
        limits: [$buckets[]
                 | . as $bucket
                 | lim($bucket.primary; $bucket.limitName),
