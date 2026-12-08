@@ -566,6 +566,56 @@ test_history() {
     is "a file older than the window is not opened" "200" \
         "$(history claude "$logs" | jq -r '[.daily[].tokens] | add')"
 
+    # Multi-block streaming logs multiple rows for one (message.id, requestId),
+    # with partial output_tokens first and the final count last. Keep the final
+    # count rather than the earliest chunk.
+    stream_logs="$work/claude-stream"
+    mkdir -p "$stream_logs/p"
+    {
+        printf '{"timestamp":"%s","requestId":"req_s","message":{"id":"msg_s","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10,"output_tokens":2}}}\n' \
+            "$(iso "$((now - 600))")"
+        printf '{"timestamp":"%s","requestId":"req_s","message":{"id":"msg_s","model":"claude-sonnet-4-5-20250929","usage":{"input_tokens":10,"output_tokens":90}}}\n' \
+            "$(iso "$((now - 595))")"
+    } > "$stream_logs/p/stream.jsonl"
+    is "streaming dedup keeps the highest token count" "100" \
+        "$(history claude "$stream_logs" | jq -r '[.daily[].tokens] | add')"
+
+    # Non-UTC timezone offsets convert to the right UTC instant instead of
+    # having their offset stripped.
+    tz_logs="$work/claude-tz"
+    mkdir -p "$tz_logs/p"
+    tz_stamp=$(date -u -d "@$((now - 1800 + 19800))" '+%Y-%m-%dT%H:%M:%S+05:30')
+    printf '{"timestamp":"%s","requestId":"req_tz","message":{"id":"msg_tz","model":"claude-sonnet-4-5","usage":{"input_tokens":45,"output_tokens":5}}}\n' \
+        "$tz_stamp" > "$tz_logs/p/tz.jsonl"
+    is "non-UTC timezone offsets land in the right hourly bucket" "50" \
+        "$(history claude "$tz_logs" | jq -r '[.hourly[].tokens] | add')"
+
+    # A truncated JSONL line (e.g. active writer) must not abort the rest of the
+    # file or subsequent files in the batch.
+    broken_logs="$work/claude-broken"
+    mkdir -p "$broken_logs/a" "$broken_logs/z"
+    {
+        printf '{"timestamp":"%s","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":10}}}\n' "$(iso "$((now - 1200))")"
+        printf '{"timestamp":"%s","broken_json\n' "$(iso "$((now - 1100))")"
+        printf '{"timestamp":"%s","requestId":"r2","message":{"id":"m2","model":"claude-sonnet-4-5","usage":{"input_tokens":20}}}\n' "$(iso "$((now - 1000))")"
+    } > "$broken_logs/a/1.jsonl"
+    printf '{"timestamp":"%s","requestId":"r3","message":{"id":"m3","model":"claude-sonnet-4-5","usage":{"input_tokens":30}}}\n' \
+        "$(iso "$((now - 900))")" > "$broken_logs/z/2.jsonl"
+    is "a truncated Claude JSONL line does not drop remaining lines or files" "60" \
+        "$(history claude "$broken_logs" | jq -r '[.daily[].tokens] | add')"
+
+    # --force bypasses MIN_AGE so manual refresh picks up newly written usage.
+    force_cache="$work/history-force.json"
+    HISTORY_FILE="$force_cache" CLAUDE_LOGS="$tz_logs" MIN_AGE=300 \
+        sh "$root/fetch-history.sh" claude > /dev/null 2>&1
+    claude_line "$((now - 1200))" msg_f req_f claude-sonnet-4-5 >> "$tz_logs/p/tz.jsonl"
+    cached_total=$(HISTORY_FILE="$force_cache" CLAUDE_LOGS="$tz_logs" MIN_AGE=300 \
+        sh "$root/fetch-history.sh" claude 2>/dev/null | jq -r '[.daily[].tokens] | add')
+    forced_total=$(HISTORY_FILE="$force_cache" CLAUDE_LOGS="$tz_logs" MIN_AGE=300 \
+        sh "$root/fetch-history.sh" --force claude 2>/dev/null | jq -r '[.daily[].tokens] | add')
+    is "cached history respects MIN_AGE" "50" "$cached_total"
+    is "--force bypasses MIN_AGE for history" "150" "$forced_total"
+
     # Codex. Deltas are per request and attributed to the most recent
     # turn_context, so a session that switches model splits correctly.
     logs="$work/codex-logs"
@@ -588,11 +638,28 @@ test_history() {
         "$(printf '%s' "$out" | jq -r '.models[0].model')"
 
     # An event with no turn_context before it has no model to name, and says so
-    # rather than borrowing the next one.
+    # rather than borrowing the previous file's model regardless of scan order.
     printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":7}}}}\n' \
-        "$(iso "$((now - 7300))")" > "$work/codex-logs/2026/08/24/rollout-bare.jsonl"
-    is "usage before any turn_context is Unknown" "7" \
+        "$(iso "$((now - 7300))")" > "$work/codex-logs/2026/08/24/00-rollout-bare.jsonl"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":11}}}}\n' \
+        "$(iso "$((now - 7250))")" > "$work/codex-logs/2026/08/24/zz-rollout-bare.jsonl"
+    is "usage before any turn_context is Unknown regardless of file order" "18" \
         "$(history codex "$logs" | jq -r '.models[] | select(.model == "Unknown") | .tokens')"
+
+    # A truncated line or non-object payload in one Codex file must not abort
+    # the rest of the file or later files.
+    codex_broken="$work/codex-broken"
+    mkdir -p "$codex_broken/a" "$codex_broken/z"
+    {
+        printf '{"timestamp":"%s","type":"turn_context","payload":{"model":"gpt-5.6-luna"}}\n' "$(iso "$((now - 2000))")"
+        printf '{"payload":"not-an-object"}\n'
+        printf '{"broken_json\n'
+        printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":25}}}}\n' "$(iso "$((now - 1900))")"
+    } > "$codex_broken/a/1.jsonl"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":35}}}}\n' \
+        "$(iso "$((now - 1800))")" > "$codex_broken/z/2.jsonl"
+    is "malformed Codex lines do not drop subsequent events or files" "60" \
+        "$(history codex "$codex_broken" | jq -r '[.daily[].tokens] | add')"
 
     # Shape, and the local-midnight boundaries the daily bars are drawn on.
     out=$(history codex "$logs")
