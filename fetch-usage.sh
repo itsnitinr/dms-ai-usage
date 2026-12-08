@@ -278,11 +278,15 @@ codex_usage() {
                    else {label: limit_label(n; b.windowDurationMins),
                          pct: (b.usedPercent | floor),
                          resets_at: b.resetsAt} end;
-    # planType is a raw id ("plus", "prolite"). Name the ones that do not
-    # title-case cleanly; anything else is title-cased word by word.
+    # planType is a raw id ("plus", "prolite"). The names for the ones that
+    # do not title-case cleanly are the labels Codex itself shows (0.171.0):
+    # the three Pro tiers go by price. Anything else is title-cased word by
+    # word.
     def plan_name(p):
       if p == null or p == "" then null
-      else ({prolite: "Pro Lite", edu: "Edu", education: "Edu"}[p | ascii_downcase]
+      else ({pro: "Pro 200", prolite: "Pro 100", promax: "Pro 500",
+             enterprise_cbp_automation: "Enterprise (Automation)",
+             edu_pro: "Edu Pro", edu: "Education"}[p | ascii_downcase]
             // (p | tostring | split("_")
                 | map(select(length > 0) | (.[:1] | ascii_upcase) + .[1:])
                 | join(" ")))

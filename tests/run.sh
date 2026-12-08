@@ -294,7 +294,7 @@ test_usage() {
 
     jq '.result.rateLimits.planType = "prolite"' "$fixtures/codex-ratelimits.json" \
         > "$work/codex-prolite.json"
-    is "prolite reads as Pro Lite" "Pro Lite" \
+    is "prolite reads as Pro 100" "Pro 100" \
         "$(usage --codex "$work/codex-prolite.json" | jq -r '.codex.plan')"
     jq '.result.rateLimits.planType = "self_serve_business"' "$fixtures/codex-ratelimits.json" \
         > "$work/codex-odd-plan.json"
