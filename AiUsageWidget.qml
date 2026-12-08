@@ -35,7 +35,7 @@ PluginComponent {
     // on the plugin's own surface URLs (a `?t=` it appends in loadPlugin), so a
     // nested URL load keeps serving the copy compiled before the edit. This root
     // is rebuilt once per load, which makes a timestamp captured here a fresh
-    // token exactly once per `plugins reload` — every file below is recompiled,
+    // token exactly once per `plugins reload`, so every file below is recompiled
     // with no per-file revision constant to remember to bump.
     readonly property string reloadToken: "?r=" + Date.now()
 
@@ -68,6 +68,18 @@ PluginComponent {
         property: "critPct"
         value: root.critPct
     }
+    Binding {
+        target: dataLoader.item
+        when: dataLoader.item !== null
+        property: "showClaude"
+        value: root.showClaude
+    }
+    Binding {
+        target: dataLoader.item
+        when: dataLoader.item !== null
+        property: "showCodex"
+        value: root.showCodex
+    }
 
     readonly property bool hasData: usageData?.hasData ?? false
     readonly property bool fetchedOnce: usageData?.fetchedOnce ?? false
@@ -88,7 +100,6 @@ PluginComponent {
         showClaude && (usageData?.claudeAuth ?? "ok") === "expired"
     readonly property bool nothingToShow: fetchedOnce && !hasData && !claudeTokenExpired
     onNothingToShowChanged: setVisibilityOverride(!nothingToShow)
-    readonly property int tick: usageData?.now ?? Math.floor(Date.now() / 1000)
 
     function countdown(reset) { return usageData ? usageData.countdown(reset) : "" }
     function resetLabel(reset) { return usageData ? usageData.resetLabel(reset) : "" }
@@ -97,26 +108,26 @@ PluginComponent {
     function freshness(snapshot) { return usageData ? usageData.freshness(snapshot) : "" }
     function authLabel(provider) { return usageData ? usageData.authLabel(provider) : "" }
     function authNote(provider) { return usageData ? usageData.authNote(provider) : "" }
+    function formatMoney(minor, currency, exponent) {
+        return usageData ? usageData.formatMoney(minor, currency, exponent) : ""
+    }
     function spendAmount(spend) { return usageData ? usageData.spendAmount(spend) : "" }
-    function refresh() { if (usageData) usageData.refresh() }
+    function refresh(force) { if (usageData) usageData.refresh(!!force) }
 
     readonly property var codexLimits: usageData?.codex?.limits ?? []
     readonly property var claudeLimits: usageData?.claude?.limits ?? []
     readonly property bool showCodexLimits: showCodex && codexLimits.length > 0
     readonly property bool showClaudeLimits: showClaude && claudeLimits.length > 0
-    // Null unless the account has overage credits switched on.
+    // Null unless the account has overage credits switched on and Claude is enabled.
     readonly property var claudeSpend: showClaude ? (usageData?.claude?.spend ?? null) : null
-    // Free Codex limit resets, soonest expiry first. Null from an app-server
-    // that does not report them. Tab-only, so it ignores showCodex.
-    readonly property var codexResets: usageData?.codex?.resets ?? null
     // Credits arrive in the same entry as the limits, so in practice they show
-    // up together — but the section is worth drawing for either one alone
-    // rather than letting the amount vanish with the windows.
+    // up together, but the section is worth drawing for either one alone rather
+    // than letting the amount vanish with the windows.
     readonly property bool showClaudeSection: showClaudeLimits || claudeSpend !== null
     readonly property int visibleProviderCount:
         (showCodexLimits ? 1 : 0) + (showClaudeSection ? 1 : 0)
     // Empty unless Claude's sign-in is what is missing, and empty while Claude
-    // is switched off — a provider nobody asked to see owes no explanation.
+    // is switched off: a provider nobody asked to see owes no explanation.
     readonly property string claudeAuthNote: showClaude ? authNote("claude") : ""
 
     function usageColor(pct) {
@@ -125,7 +136,7 @@ PluginComponent {
 
     function maxPct() {
         let maximum = -1
-        const limits = codexLimits.concat(claudeLimits)
+        const limits = (showCodex ? codexLimits : []).concat(showClaude ? claudeLimits : [])
         for (let i = 0; i < limits.length; i++)
             maximum = Math.max(maximum, limits[i].pct)
         // An uncapped credit balance has no percentage to contribute: pct is 0
@@ -137,7 +148,7 @@ PluginComponent {
 
     // The number in the bar reads the same maximum the tint does, so the digits
     // and the color can never disagree about how bad things are. A bar too
-    // narrow for a percent sign — every vertical one — drops it and keeps the
+    // narrow for a percent sign (every vertical one) drops it and keeps the
     // digits, which are the part worth reading.
     function barValue(withSign) {
         const maximum = maxPct()
@@ -155,8 +166,8 @@ PluginComponent {
     }
 
     // One line, because DankTooltip is one line: it clamps at 300px and elides
-    // whatever runs past. So the long form — which names the window each number
-    // belongs to — gives way to a short one rather than letting an ellipsis eat
+    // whatever runs past. So the long form, which names the window each number
+    // belongs to, gives way to a short one rather than letting an ellipsis eat
     // whichever provider happens to sit last. The pill says how bad it is; this
     // says which of them is that bad; the popout has the rest.
     function tooltipText() {
@@ -182,8 +193,13 @@ PluginComponent {
             else if (authLabel("claude"))
                 add("Claude " + authLabel("claude"), "Claude " + authLabel("claude"))
             if (claudeSpend) {
-                const credits = "Credits "
-                              + (claudeSpend.limit_reached ? "spent" : claudeSpend.pct + "%")
+                const capped = (claudeSpend.limit_minor ?? 0) > 0
+                const detail = claudeSpend.limit_reached
+                    ? "spent"
+                    : capped
+                      ? claudeSpend.pct + "%"
+                      : formatMoney(claudeSpend.used_minor, claudeSpend.currency, claudeSpend.exponent)
+                const credits = "Credits " + detail
                 add(credits, credits)
             }
         }
@@ -246,19 +262,23 @@ PluginComponent {
             height: creditsLabel.implicitHeight
 
             StyledText {
-                id: creditsLabel
-                anchors.left: parent.left
-                text: "Credits"
-                color: Theme.surfaceText
-                font.pixelSize: Theme.fontSizeSmall
-            }
-            StyledText {
+                id: creditsPct
                 anchors.right: parent.right
                 visible: spendMeter.capped
                 text: (spendMeter.spend?.pct ?? 0) + "% used"
                 color: spendMeter.meterColor
                 font.pixelSize: Theme.fontSizeSmall
                 font.weight: Font.Medium
+            }
+            StyledText {
+                id: creditsLabel
+                anchors.left: parent.left
+                anchors.right: spendMeter.capped ? creditsPct.left : parent.right
+                anchors.rightMargin: spendMeter.capped ? Theme.spacingS : 0
+                elide: Text.ElideRight
+                text: "Credits"
+                color: Theme.surfaceText
+                font.pixelSize: Theme.fontSizeSmall
             }
         }
 
@@ -286,17 +306,21 @@ PluginComponent {
             height: creditsAmount.implicitHeight
 
             StyledText {
-                id: creditsAmount
-                anchors.left: parent.left
-                text: root.spendAmount(spendMeter.spend)
-                color: Theme.surfaceVariantText
-                font.pixelSize: Theme.fontSizeSmall
-            }
-            StyledText {
+                id: creditsReached
                 anchors.right: parent.right
                 visible: spendMeter.reached
                 text: "Limit reached"
                 color: Theme.error
+                font.pixelSize: Theme.fontSizeSmall
+            }
+            StyledText {
+                id: creditsAmount
+                anchors.left: parent.left
+                anchors.right: spendMeter.reached ? creditsReached.left : parent.right
+                anchors.rightMargin: spendMeter.reached ? Theme.spacingS : 0
+                elide: Text.ElideRight
+                text: root.spendAmount(spendMeter.spend)
+                color: Theme.surfaceVariantText
                 font.pixelSize: Theme.fontSizeSmall
             }
         }
@@ -329,37 +353,40 @@ PluginComponent {
             height: Math.max(Theme.fontSizeMedium + 3,
                              overviewProviderTitle.implicitHeight)
 
-            Row {
+            DankSVGIcon {
+                id: overviewProviderIcon
+                source: overviewLimits.providerIcon
+                size: Theme.fontSizeMedium + 3
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Theme.spacingXS
-
-                DankSVGIcon {
-                    source: overviewLimits.providerIcon
-                    size: Theme.fontSizeMedium + 3
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                StyledText {
-                    id: overviewProviderTitle
-                    text: overviewLimits.providerName
-                    color: Theme.surfaceText
-                    font.pixelSize: Theme.fontSizeMedium
-                    font.weight: Font.Bold
-                    anchors.verticalCenter: parent.verticalCenter
-                }
-                StyledText {
-                    text: overviewLimits.plan
-                    visible: text.length > 0
-                    color: Theme.surfaceTextMedium
-                    font.pixelSize: Theme.fontSizeSmall
-                    anchors.verticalCenter: parent.verticalCenter
-                }
             }
-
             StyledText {
+                id: overviewProviderTitle
+                anchors.left: overviewProviderIcon.right
+                anchors.leftMargin: Theme.spacingXS
+                anchors.verticalCenter: parent.verticalCenter
+                text: overviewLimits.providerName
+                color: Theme.surfaceText
+                font.pixelSize: Theme.fontSizeMedium
+                font.weight: Font.Bold
+            }
+            StyledText {
+                id: overviewFreshness
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 text: overviewLimits.freshness
+                color: Theme.surfaceTextMedium
+                font.pixelSize: Theme.fontSizeSmall
+            }
+            StyledText {
+                anchors.left: overviewProviderTitle.right
+                anchors.leftMargin: Theme.spacingXS
+                anchors.right: overviewFreshness.left
+                anchors.rightMargin: Theme.spacingS
+                anchors.verticalCenter: parent.verticalCenter
+                text: overviewLimits.plan
+                visible: text.length > 0
+                elide: Text.ElideRight
                 color: Theme.surfaceTextMedium
                 font.pixelSize: Theme.fontSizeSmall
             }
@@ -382,18 +409,22 @@ PluginComponent {
                         height: limitName.implicitHeight
 
                         StyledText {
-                            id: limitName
-                            anchors.left: parent.left
-                            text: modelData.label
-                            color: Theme.surfaceText
-                            font.pixelSize: Theme.fontSizeSmall
-                        }
-                        StyledText {
+                            id: overviewLimitPct
                             anchors.right: parent.right
                             text: modelData.pct + "% used"
                             color: root.usageColor(modelData.pct)
                             font.pixelSize: Theme.fontSizeSmall
                             font.weight: Font.Medium
+                        }
+                        StyledText {
+                            id: limitName
+                            anchors.left: parent.left
+                            anchors.right: overviewLimitPct.left
+                            anchors.rightMargin: Theme.spacingS
+                            elide: Text.ElideRight
+                            text: modelData.label
+                            color: Theme.surfaceText
+                            font.pixelSize: Theme.fontSizeSmall
                         }
                     }
 
@@ -420,17 +451,19 @@ PluginComponent {
                         height: resetText.implicitHeight
 
                         StyledText {
-                            id: resetText
-                            readonly property int t: root.tick
-                            anchors.left: parent.left
-                            text: root.resetLabel(modelData.resets_at)
+                            id: resetClock
+                            anchors.right: parent.right
+                            text: root.resetTime(modelData.resets_at)
                             color: Theme.surfaceVariantText
                             font.pixelSize: Theme.fontSizeSmall
                         }
                         StyledText {
-                            readonly property int t: root.tick
-                            anchors.right: parent.right
-                            text: root.resetTime(modelData.resets_at)
+                            id: resetText
+                            anchors.left: parent.left
+                            anchors.right: resetClock.left
+                            anchors.rightMargin: Theme.spacingS
+                            elide: Text.ElideRight
+                            text: root.resetLabel(modelData.resets_at)
                             color: Theme.surfaceVariantText
                             font.pixelSize: Theme.fontSizeSmall
                         }
@@ -445,9 +478,9 @@ PluginComponent {
         }
     }
 
-    pillRightClickAction: function () { root.refresh() }
+    pillRightClickAction: function () { root.refresh(true) }
 
-    // Content only — BasePill draws the background, owns click and ripple, and
+    // Content only: BasePill draws the background, owns click and ripple, and
     // sizes itself from this item's implicit size, which is why the layout below
     // hands its own implicit size up rather than filling anything.
     component BarPill: Item {
@@ -464,6 +497,8 @@ PluginComponent {
 
         implicitWidth: layout.implicitWidth
         implicitHeight: layout.implicitHeight
+
+        Component.onDestruction: hideTooltip()
 
         Grid {
             id: layout
@@ -571,7 +606,7 @@ PluginComponent {
             // DankPopout keeps this content tree loaded after close so re-opening
             // is instant, which means destruction is not a close signal and the
             // last provider tab would otherwise keep scanning session logs every
-            // five minutes for the rest of the session. Window visibility is the
+            // six minutes for the rest of the session. Window visibility is the
             // signal that actually tracks whether anything is on screen.
             readonly property bool onScreen: Window.window?.visible ?? false
 
@@ -587,7 +622,9 @@ PluginComponent {
                     iconName: "refresh"
                     iconColor: Theme.surfaceTextMedium
                     tooltipText: "Refresh current view"
-                    onClicked: root.refresh()
+                    enabled: !(root.usageData?.limitsLoading ?? false)
+                    opacity: enabled ? 1 : 0.45
+                    onClicked: root.refresh(true)
                 }
             }
 
@@ -642,20 +679,23 @@ PluginComponent {
                     // the thinning rather than implicitWidth so the bar keeps a
                     // 10px grab area to drag.
                     Binding {
-                        target: pageFlick.verticalScrollBar
+                        target: pageFlick.verticalScrollBar ?? null
+                        when: pageFlick.verticalScrollBar != null
                         property: "padding"
                         value: 3
                     }
                     Binding {
-                        target: pageFlick.verticalScrollBar.contentItem
+                        target: pageFlick.verticalScrollBar?.contentItem ?? null
+                        when: pageFlick.verticalScrollBar?.contentItem != null
                         property: "color"
-                        value: pageFlick.verticalScrollBar.pressed
+                        value: (pageFlick.verticalScrollBar?.pressed ?? false)
                                ? Theme.outline : Theme.outlineMedium
                     }
                     Binding {
-                        target: pageFlick.verticalScrollBar.contentItem
+                        target: pageFlick.verticalScrollBar?.contentItem ?? null
+                        when: pageFlick.verticalScrollBar?.contentItem != null
                         property: "opacity"
-                        value: pageFlick.verticalScrollBar.pressed ? 0.9 : 0.45
+                        value: (pageFlick.verticalScrollBar?.pressed ?? false) ? 0.9 : 0.45
                     }
 
                     Column {
@@ -736,6 +776,12 @@ PluginComponent {
                     Binding {
                         target: providerLoader.item
                         when: providerLoader.item !== null
+                        property: "usageData"
+                        value: root.usageData
+                    }
+                    Binding {
+                        target: providerLoader.item
+                        when: providerLoader.item !== null
                         property: "reloadToken"
                         value: root.reloadToken
                     }
@@ -764,89 +810,7 @@ PluginComponent {
                         property: "providerColor"
                         value: root.activeProvider === "claude" ? Theme.primary : Theme.tertiary
                     }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "plan"
-                        value: (root.activeProvider === "claude"
-                                ? root.usageData?.claude?.plan
-                                : root.usageData?.codex?.plan) ?? ""
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "freshness"
-                        value: root.freshness(root.activeProvider === "claude"
-                                              ? root.usageData?.claude
-                                              : root.usageData?.codex)
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "authLabel"
-                        value: root.authLabel(root.activeProvider)
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "authNote"
-                        value: root.authNote(root.activeProvider)
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "limits"
-                        value: root.activeProvider === "claude"
-                               ? root.claudeLimits : root.codexLimits
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "spend"
-                        value: root.activeProvider === "claude" ? root.claudeSpend : null
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "resets"
-                        value: root.activeProvider === "codex" ? root.codexResets : null
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "history"
-                        value: root.usageData
-                               ? root.usageData.historyFor(root.activeProvider) : null
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "historyLoading"
-                        value: root.usageData
-                               ? root.usageData.historyLoading(root.activeProvider) : false
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "historyFailed"
-                        value: root.usageData
-                               ? root.usageData.historyFailed(root.activeProvider) : false
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "historyStale"
-                        value: root.usageData
-                               ? root.usageData.historyStale(root.activeProvider) : false
-                    }
-                    Binding {
-                        target: providerLoader.item
-                        when: providerLoader.item !== null
-                        property: "now"
-                        value: root.usageData?.now ?? Math.floor(Date.now() / 1000)
-                    }
                 }
-
             }
         }
     }

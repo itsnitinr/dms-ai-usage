@@ -7,10 +7,12 @@ Column {
     id: root
 
     property var buckets: []            // [{start, tokens}], oldest first
+    property string seriesKey: ""
     property color barColor: Theme.primary
     property int hovered: -1
 
     readonly property int count: buckets.length
+    readonly property bool validHover: hovered >= 0 && hovered < count
     readonly property real peak: {
         let value = 0
         for (let i = 0; i < buckets.length; i++)
@@ -37,10 +39,24 @@ Column {
 
     spacing: Theme.spacingS
 
+    // Reset settling when switching providers on a reused UsageProviderPage so
+    // Codex <-> Claude tab switches do not animate from the other provider's peak.
+    onSeriesKeyChanged: {
+        hovered = -1
+        barsSettled = false
+        if (buckets.length > 0)
+            Qt.callLater(function () {
+                if (root.buckets.length > 0)
+                    root.barsSettled = true
+            })
+    }
+
     // Reads buckets.length rather than `count`: derived bindings have not
     // necessarily re-evaluated yet when this handler runs, which is the same
     // staleness that produced the flash in the first place.
     onBucketsChanged: {
+        if (hovered >= buckets.length)
+            hovered = -1
         if (buckets.length > 0 && !barsSettled)
             Qt.callLater(function () { root.barsSettled = true })
     }
@@ -59,7 +75,10 @@ Column {
 
     function hourLabel(start) {
         const d = new Date(start * 1000)
-        return String(d.getHours()).padStart(2, "0") + ":00"
+        if (SettingsData.use24HourClock)
+            return String(d.getHours()).padStart(2, "0") + ":00"
+        const fmt = SettingsData.padHours12Hour ? "hh AP" : "h AP"
+        return d.toLocaleTimeString(Qt.locale(), fmt)
     }
 
     Item {
@@ -69,7 +88,7 @@ Column {
         StyledText {
             id: caption
             anchors.left: parent.left
-            text: root.hovered >= 0
+            text: root.validHover
                   ? root.hourLabel(root.buckets[root.hovered].start)
                   : "Last 24 hours"
             color: Theme.surfaceTextMedium
@@ -78,7 +97,7 @@ Column {
 
         StyledText {
             anchors.right: parent.right
-            text: root.hovered >= 0
+            text: root.validHover
                   ? root.formatTokens(root.buckets[root.hovered].tokens || 0)
                   : root.formatTokens(root.total) + " total"
             color: Theme.surfaceText
@@ -128,7 +147,7 @@ Column {
                                                        value / root.peak * parent.height))
                         radius: Math.min(2, width / 2)
                         color: root.barColor
-                        opacity: root.hovered < 0 || root.hovered === index ? 1 : 0.35
+                        opacity: !root.validHover || root.hovered === index ? 1 : 0.35
 
                         Behavior on height {
                             enabled: root.barsSettled
