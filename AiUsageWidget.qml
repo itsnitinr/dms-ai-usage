@@ -110,6 +110,7 @@ PluginComponent {
     function countdown(reset) { return usageData ? usageData.countdown(reset) : "" }
     function resetLabel(reset) { return usageData ? usageData.resetLabel(reset) : "" }
     function resetTime(reset) { return usageData ? usageData.resetTime(reset) : "" }
+    function pace(limit, capturedAt) { return usageData ? usageData.pace(limit, capturedAt) : null }
     function minutesSince(ts) { return usageData ? usageData.minutesSince(ts) : -1 }
     function freshness(snapshot) { return usageData ? usageData.freshness(snapshot) : "" }
     function authLabel(provider) { return usageData ? usageData.authLabel(provider) : "" }
@@ -341,6 +342,7 @@ PluginComponent {
         required property var limits
         property var spend: null
         property string plan: ""
+        property int capturedAt: 0
         property string freshness: "live"
         property bool first: false
 
@@ -406,7 +408,9 @@ PluginComponent {
                 model: overviewLimits.limits
 
                 delegate: Column {
+                    id: limitRow
                     required property var modelData
+                    readonly property var pace: root.pace(modelData, overviewLimits.capturedAt)
                     width: parent.width
                     spacing: Theme.spacingXXS
 
@@ -450,6 +454,19 @@ PluginComponent {
                                 NumberAnimation { duration: Theme.shortDuration; easing.type: Easing.OutCubic }
                             }
                         }
+
+                        // Where the window's clock stands. Fill reaching past
+                        // this line is running ahead of an even pace.
+                        Rectangle {
+                            visible: limitRow.pace !== null
+                            width: 2
+                            height: parent.height + 4
+                            radius: 1
+                            anchors.verticalCenter: parent.verticalCenter
+                            x: parent.width * (limitRow.pace?.timeFrac ?? 0) - width / 2
+                            color: Theme.surfaceText
+                            opacity: 0.6
+                        }
                     }
 
                     Item {
@@ -473,6 +490,15 @@ PluginComponent {
                             color: Theme.surfaceVariantText
                             font.pixelSize: Theme.fontSizeSmall
                         }
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: text.length > 0
+                        text: limitRow.pace?.text ?? ""
+                        elide: Text.ElideRight
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontSizeSmall
                     }
                 }
             }
@@ -721,6 +747,7 @@ PluginComponent {
                             plan: root.usageData?.codex?.plan ?? ""
                             freshness: root.freshness(root.usageData?.codex)
                             limits: root.codexLimits
+                            capturedAt: root.usageData?.codex?.captured_at ?? 0
                         }
 
                         OverviewLimits {
@@ -733,6 +760,7 @@ PluginComponent {
                             plan: root.usageData?.claude?.plan ?? ""
                             freshness: root.freshness(root.usageData?.claude)
                             limits: root.claudeLimits
+                            capturedAt: root.usageData?.claude?.captured_at ?? 0
                             spend: root.claudeSpend
                         }
 

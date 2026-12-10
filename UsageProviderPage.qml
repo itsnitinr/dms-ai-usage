@@ -85,6 +85,10 @@ Column {
         return usageData ? usageData.resetTime(reset) : ""
     }
 
+    function pace(limit, capturedAt) {
+        return usageData ? usageData.pace(limit, capturedAt) : null
+    }
+
     function expiryLabel(credit) {
         return usageData ? usageData.expiryLabel(credit, resetTitlesVary) : ""
     }
@@ -241,7 +245,9 @@ Column {
                 model: root.limits
 
                 delegate: Column {
+                    id: limitRow
                     required property var modelData
+                    readonly property var pace: root.pace(modelData, root.snapshot?.captured_at)
                     width: parent.width
                     spacing: Theme.spacingXXS
 
@@ -285,6 +291,19 @@ Column {
                                 NumberAnimation { duration: Theme.shortDuration; easing.type: Easing.OutCubic }
                             }
                         }
+
+                        // Where the window's clock stands. Fill reaching past
+                        // this line is running ahead of an even pace.
+                        Rectangle {
+                            visible: limitRow.pace !== null
+                            width: 2
+                            height: parent.height + 4
+                            radius: 1
+                            anchors.verticalCenter: parent.verticalCenter
+                            x: parent.width * (limitRow.pace?.timeFrac ?? 0) - width / 2
+                            color: Theme.surfaceText
+                            opacity: 0.6
+                        }
                     }
 
                     Item {
@@ -308,6 +327,15 @@ Column {
                             color: Theme.surfaceVariantText
                             font.pixelSize: Theme.fontSizeSmall
                         }
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        visible: text.length > 0
+                        text: limitRow.pace?.text ?? ""
+                        elide: Text.ElideRight
+                        color: Theme.warning
+                        font.pixelSize: Theme.fontSizeSmall
                     }
                 }
             }

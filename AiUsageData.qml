@@ -73,6 +73,10 @@ Item {
         const s = reset - now
         if (!reset || s <= 0)
             return "now"
+        return formatDuration(s)
+    }
+
+    function formatDuration(s) {
         const d = Math.floor(s / 86400)
         const h = Math.floor((s % 86400) / 3600)
         const m = Math.floor((s % 3600) / 60)
@@ -131,6 +135,52 @@ Item {
         if (days < 7)
             return at.toLocaleDateString(Qt.locale(), "ddd") + " " + clock
         return at.toLocaleDateString(Qt.locale(), "d MMM") + " " + clock
+    }
+
+    // Where a window is heading, by straight-line extrapolation: the share of it
+    // used so far against the share of its time gone. Returns null when there is
+    // no window to measure against, which is a Codex bucket with no stated
+    // length, a cache from before window_secs existed, or a window not yet open.
+    //
+    //   timeFrac  how far through its window the clock is, 0..1, for the tick
+    //   text      the warning line, empty unless the window runs out early
+    //   warn      true when the projection runs out before the reset
+    //
+    // A healthy forecast gets no text at all. The tick already shows it, and a
+    // line under every meter saying all is well crowded the popout for nothing.
+    //
+    // The usage figure is as of the fetch, so elapsed time is measured to the
+    // fetch as well. A carried-forward entry has had no chance to climb since it
+    // was read, and dividing it by the time up to now would understate the rate.
+    function pace(limit, capturedAt) {
+        const win = limit?.window_secs || 0
+        const reset = limit?.resets_at || 0
+        if (win <= 0 || reset <= now)
+            return null
+        const start = reset - win
+        const result = {
+            timeFrac: Math.max(0, Math.min(1, (now - start) / win)),
+            text: "",
+            warn: false
+        }
+        if (limit.pct >= 100) {
+            result.text = "Limit reached"
+            result.warn = true
+            return result
+        }
+        // A few minutes into a window, one prompt reads as a rate that would
+        // empty the week by lunchtime. Wait for a twentieth of the window (and
+        // never less than a quarter hour) before extrapolating anything.
+        const elapsed = (capturedAt || now) - start
+        if (limit.pct <= 0 || elapsed < Math.max(900, win * 0.05))
+            return result
+        const runsOutAt = start + elapsed * 100 / limit.pct
+        if (runsOutAt < reset) {
+            result.text = "At this pace, out by " + resetTime(Math.max(runsOutAt, now))
+                          + " · " + formatDuration(reset - runsOutAt) + " before reset"
+            result.warn = true
+        }
+        return result
     }
 
     function minutesSince(ts) {

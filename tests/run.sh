@@ -138,6 +138,10 @@ test_usage() {
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].pct')"
     is "reset time converts to epoch" "1893499200" \
         "$(printf '%s' "$out" | jq -r '.claude.limits[0].resets_at')"
+    # The widget projects pace from these, so a missing one silently drops the
+    # forecast line rather than breaking anything visible.
+    is "each Claude window carries its length" "18000 604800" \
+        "$(printf '%s' "$out" | jq -r '[.claude.limits[].window_secs] | join(" ")')"
     jq '.five_hour.resets_at = "2030-01-01T17:30:00+05:30"' \
         "$fixtures/claude-usage.json" > "$work/claude-tz.json"
     is "non-UTC reset offset converts to the right UTC epoch" "1893499200" \
@@ -175,6 +179,8 @@ test_usage() {
         "$(printf '%s' "$out_scoped" | jq -r '[.claude.limits[].label] | join(" ")')"
     is "scoped limit pct and reset" "37 1893542400" \
         "$(printf '%s' "$out_scoped" | jq -r '.claude.limits[2] | "\(.pct) \(.resets_at)"')"
+    is "a scoped limit is a weekly window" "604800" \
+        "$(printf '%s' "$out_scoped" | jq -r '.claude.limits[2].window_secs')"
     jq '.limits = "nope"' "$fixtures/claude-usage.json" > "$work/limits-odd.json"
     is "a non-list limits field is ignored" "5-hour Weekly" \
         "$(usage --body "$work/limits-odd.json" | jq -r '[.claude.limits[].label] | join(" ")')"
@@ -327,6 +333,13 @@ test_usage() {
         "$(printf '%s' "$out" | jq -r '.codex.limits[0].label')"
     is "codex percentage floors" "15" \
         "$(printf '%s' "$out" | jq -r '.codex.limits[0].pct')"
+    is "codex window length comes from its duration" "604800" \
+        "$(printf '%s' "$out" | jq -r '.codex.limits[0].window_secs')"
+    jq '.result.rateLimits.primary.windowDurationMins = null
+        | .result.rateLimitsByLimitId.codex.primary.windowDurationMins = null' \
+        "$fixtures/codex-ratelimits.json" > "$work/codex-no-window.json"
+    is "an unstated codex window has no length" "null" \
+        "$(usage --codex "$work/codex-no-window.json" | jq -r '.codex.limits[0].window_secs')"
 
     # rateLimitsByLimitId is preferred, so a response carrying only that must
     # still produce limits.

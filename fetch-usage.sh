@@ -11,7 +11,8 @@
 # rate-limit buckets. This is live and does not inspect session rollout logs.
 #
 # Output:
-#   {captured_at, claude: {captured_at, plan, limits:[{label,pct,resets_at}],
+#   {captured_at, claude: {captured_at, plan,
+#                          limits:[{label,pct,resets_at,window_secs}],
 #                          spend: {pct,used_minor,limit_minor,currency,exponent,
 #                                  limit_reached}|null}|null,
 #                 codex:  {captured_at, plan, limits:[...],
@@ -275,9 +276,12 @@ claude_usage() {
   printf '%s\n' "$body" | jq -e 'type == "object" and has("five_hour")' >/dev/null 2>&1 || return
 
   claude_result=$(printf '%s\n' "$body" | jq -c --argjson now "$now" --arg plan "$claude_plan" "$JQ_LIB"'
-    def lim(b; n):
+    # window_secs is what the widget projects pace against. This endpoint never
+    # states it, but the name of each block is its length.
+    def lim(b; n; w):
       if b == null or (b.utilization | type) != "number" then empty
-      else {label: n, pct: (b.utilization | floor), resets_at: epoch(b.resets_at)} end;
+      else {label: n, pct: (b.utilization | floor), resets_at: epoch(b.resets_at),
+            window_secs: w} end;
 
     # Overage credits, for accounts that have them switched on. Money is not a
     # rate-limit window (it has a cap and no reset this response knows about),
@@ -322,11 +326,13 @@ claude_usage() {
       [(.limits | if type == "array" then .[] else empty end)
        | select(.kind == "weekly_scoped" and (.percent | type) == "number")
        | {label: ("Weekly · " + scope_name(.scope // {})),
-          pct: (.percent | floor), resets_at: epoch(.resets_at)}]
+          pct: (.percent | floor), resets_at: epoch(.resets_at),
+          window_secs: 604800}]
       | unique_by(.label);
 
     {captured_at: $now,
-     limits: ([lim(.five_hour; "5-hour"), lim(.seven_day; "Weekly")] + scoped_limits),
+     limits: ([lim(.five_hour; "5-hour"; 18000), lim(.seven_day; "Weekly"; 604800)]
+              + scoped_limits),
      plan: (if $plan == "" then null else $plan end),
      spend: spend_block}
     | select((.limits | length) > 0 or .spend != null)
@@ -357,7 +363,9 @@ codex_usage() {
       if b == null or (b.usedPercent | type) != "number" then empty
       else {label: limit_label(n; b.windowDurationMins),
             pct: (b.usedPercent | floor),
-            resets_at: b.resetsAt} end;
+            resets_at: b.resetsAt,
+            window_secs: (if (b.windowDurationMins | type) == "number"
+                          then b.windowDurationMins * 60 else null end)} end;
     # planType is a raw id ("plus", "prolite"). The names for the ones that
     # do not title-case cleanly are the labels Codex itself shows (0.171.0):
     # the three Pro tiers go by price. Anything else is title-cased word by

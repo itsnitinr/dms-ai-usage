@@ -37,6 +37,13 @@ at 300px, so the window labels drop out when the line would not fit whole,
 rather than letting an ellipsis eat whichever provider comes last. The tooltip
 yields while the popout is open, including on bars that open popouts on hover.
 
+Each meter also says where it is heading. A tick on the track marks how far
+through its window the clock is, so fill reaching past the tick is running
+ahead of an even pace. When a straight-line projection from usage so far
+against time so far runs out before the reset, an amber line says so:
+`At this pace, out by Thu 14:20 · 2d 3h before reset`. A healthy limit gets no
+line, only the tick. Details in **Pace projection** below.
+
 A limit passing 70% raises a desktop notification, and 90% raises a critical
 one, at most once per window per threshold. Details in **Threshold
 notifications** below.
@@ -129,6 +136,27 @@ app-server that does not report resets leaves the field `null`; an account with
 none gets `[]`.
 
 Both providers are optional — the widget renders whichever ones report.
+
+### Pace projection
+
+Every limit in the snapshot carries `window_secs`, the length of its window.
+Claude's endpoint never states it, but its blocks are named for it (`five_hour`
+is 18000, `seven_day` and every per-model weekly limit 604800). Codex reports
+`windowDurationMins` per bucket; one without it gets `null` and simply has no
+projection.
+
+With the length and the reset time, the window's start is known, and the
+limit runs out at `start + elapsed × 100 ÷ pct`. Elapsed time is measured to the fetch
+rather than to now: a carried-forward entry has had no chance to climb since it
+was read, and dividing it by the full time since would understate the rate.
+
+The warning stays off until a twentieth of the window has passed (and at least
+15 minutes), because one prompt a few minutes into a window extrapolates to an
+empty week by lunchtime. It also stays off at 0%, where there is no rate to
+project. The tick has no such delay: time elapsed is a fact, not a forecast.
+
+It is a straight line through a curve with nights and weekends in it, so read
+it as "how hard am I leaning on this", not as a schedule.
 
 ### Threshold notifications
 
